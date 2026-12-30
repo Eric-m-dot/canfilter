@@ -5,7 +5,6 @@
 // Keep the usable capacity of the original 16-slot, one-empty-slot ring.
 #define ACC_CAPACITY 15U
 #define LOCKOUT_HOLD_MS 500U
-#define STARTUP_END_MS 2000U
 
 typedef struct {
   uint32_t ms;
@@ -31,8 +30,12 @@ static struct {
   sample_time direct, translated;
 } commands;
 
-// Once the boot window closes, neither a mode switch nor tick wrap reopens it.
-static bool startup_finished;
+uint8_t toyota_checksum(uint32_t id, const uint8_t *data, uint8_t length)
+{
+  uint32_t sum = (id >> 8) + (id & 0xFFU) + length;
+  for (unsigned i = 0; i + 1U < length; ++i) sum += data[i];
+  return (uint8_t)sum;
+}
 
 void control_expire_commands(void)
 {
@@ -97,7 +100,9 @@ void control_observe_vehicle(uint32_t id, const uint8_t *data, uint32_t dlc, uin
       }
       break;
     case 0x245U:
-      if (dlc == 8U) {
+      // Keep the legacy eight-byte hint. Only trust the short variant with
+      // its own checksum. This latch can only inhibit the speed-lockout mask.
+      if (dlc == 8U || (dlc == 5U && data[4] == toyota_checksum(id, data, 5U))) {
         vehicle.hybrid = true;
       }
       break;
@@ -139,13 +144,20 @@ static void remove_expired(uint32_t now)
   }
 }
 
-void control_observe_direct(uint32_t now)
+static bool cancel_requested(const uint8_t data[8])
 {
-  // This ACC message has already been sent on the vehicle bus. Do not mix
-  // it with commands waiting to be translated onto that same bus.
+  return (data[3] & 0x01U) != 0U; // ACC_CONTROL.CANCEL_REQ, distinct from cut-in.
+}
+
+bool control_observe_direct(const uint8_t data[8], uint32_t now)
+{
+  // A cancel was already delivered on the vehicle bus. Release both command
+  // sources immediately, without opening another duplicate-suppression window.
   control_expire_commands();
+  if (cancel_requested(data)) return false;
   commands.direct.ms = now;
   commands.direct.valid = true;
+  return true;
 }
 
 control_queue_result control_queue_acc(const uint8_t data[8], uint32_t now)
@@ -187,8 +199,10 @@ static void apply_speed_lockout(uint8_t data[8], bool enabled, uint32_t now)
 control_action control_handle_acc(uint8_t data[8], uint32_t now, bool inhibited,
                                   const control_options *options)
 {
-  if (now >= STARTUP_END_MS) {
-    startup_finished = true;
+  // A validated factory cancellation takes priority over either controller.
+  if (cancel_requested(data)) {
+    control_expire_commands();
+    return CONTROL_FORWARD_CANCEL;
   }
   if (inhibited) {
     control_expire_commands();
@@ -220,17 +234,9 @@ control_action control_handle_acc(uint8_t data[8], uint32_t now, bool inhibited,
     return CONTROL_UPDATE_CHECKSUM;
   }
 
-  if (vehicle.low_speed_lockout == 3U) {
-    // Confine the existing startup sequence to stationary initialization.
-    if (startup_finished || vehicle.speed_centi_kph || vehicle.cruise_active ||
-        (data[2] & 0x0CU) || (data[3] & 0x02U)) {
-      return CONTROL_FORWARD_ORIGINAL;
-    }
-    memset(data, 0, 7);
-    data[2] = now < 800U ? 0x01U : (now > 1800U ? 0x43U : 0x41U);
-    return CONTROL_UPDATE_CHECKSUM;
-  }
-  if (stock_type != 2U) {
+  // The initialization payload belongs to the radar. Gateway uptime is
+  // independent of the vehicle's ignition and radar startup sequence.
+  if (vehicle.low_speed_lockout == 3U || stock_type != 2U) {
     return CONTROL_FORWARD_ORIGINAL;
   }
   data[2] = (data[2] & 0x3FU) | 0x41U;

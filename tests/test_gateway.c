@@ -141,21 +141,27 @@ static void test_frames(void)
   assert(sent == ++n && last_tx.StdId == 0x283 && !memcmp(output,data,7));
 }
 
-static void test_acc_forwarding(void)
+static void prepare_acc(void)
 {
   const uint8_t idle1[8] = {0,0,0,0,0,0,0x8C};
   const uint8_t idle2[8] = {0,0,1,0,0,0,0,0x50};
-  uint8_t stock[8] = {0,0,0x80};
-  stock[7] = toyota_checksum(0x343, stock, 8);
-  const CAN_RxHeaderTypeDef frame = {.StdId=0x343, .DLC=8};
   control_reset();
   aeb_timeout = MAX_AEB_TIMEOUT;
+  acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
   operation_start(&operation, DEFAULT_FEATURES, CONFIG_OK, 1);
   receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0xB4, .DLC=8}, (uint8_t[8]){0});
   receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0x1D2, .DLC=8}, (uint8_t[8]){0});
   receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0x1D3, .DLC=8}, (uint8_t[8]){0});
   receive(&hcan2, (CAN_RxHeaderTypeDef){.StdId=0x283, .DLC=7}, idle1);
   receive(&hcan2, (CAN_RxHeaderTypeDef){.StdId=0x344, .DLC=8}, idle2);
+}
+
+static void test_acc_forwarding(void)
+{
+  uint8_t stock[8] = {0,0,0x80};
+  stock[7] = toyota_checksum(0x343, stock, 8);
+  const CAN_RxHeaderTypeDef frame = {.StdId=0x343, .DLC=8};
+  prepare_acc();
   uint32_t before = sent;
   hcan1.free = 1;
   receive(&hcan2, frame, stock);
@@ -174,6 +180,73 @@ static void test_acc_forwarding(void)
   stock[7] ^= 1U;
   receive(&hcan2, frame, stock);
   assert(sent == before + 4 && memcmp(output, stock, 8) == 0);
+}
+
+static void test_acc_cancel(void)
+{
+  const CAN_RxHeaderTypeDef acc = {.StdId=0x343, .DLC=8};
+  const CAN_RxHeaderTypeDef translated = {.StdId=CAN_FILTER_ACC_CONTROL, .DLC=8};
+  const uint8_t stock[8] = {0,0,0x40,0,1,0,0,0x8F};
+  const uint8_t cut_in[8] = {0,0,0x40,2,0,0,0,0x90};
+  const uint8_t cancel[8] = {0,0,0x80,3,0x12,0,0,0xE3};
+  prepare_acc();
+
+  /* Cut-in alone is a direct command. Malformed or unrelated cancels must
+   * not clear it, and only the mirror should be sent before expiry. */
+  receive(&hcan1, acc, cut_in);
+  assert(acc_control_timeout == 0);
+  receive(&hcan1, acc, (uint8_t[8]){0,0,0x80,1});
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0x343, .DLC=7}, cancel);
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.ExtId=0x343, .IDE=CAN_ID_EXT, .DLC=8}, cancel);
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0x343, .RTR=CAN_RTR_REMOTE, .DLC=8}, cancel);
+  for (unsigned ms = 10; ms < CONTROL_ACC_TIMEOUT_MS; ms += 10) {
+    ticks += 10;
+    HAL_TIM_PeriodElapsedCallback(&htim6);
+  }
+  assert(acc_control_timeout == CONTROL_ACC_TIMEOUT_MS - 10U);
+  uint32_t before = sent;
+  ticks += 9;
+  receive(&hcan2, acc, stock);
+  assert(sent == before + 1 && last_tx.StdId == CAN_FILTER_ACC_CONTROL_COPY);
+  assert(!memcmp(output, stock, 7) && output[7] == 0xF5);
+  ++ticks;
+  HAL_TIM_PeriodElapsedCallback(&htim6);
+  assert(acc_control_timeout == MAX_ACC_CONTROL_TIMEOUT);
+  receive(&hcan2, acc, stock);
+  assert(sent == before + 3 && last_tx.StdId == 0x343 && !memcmp(output, stock, 8));
+
+  /* Either direction of cancellation clears both kinds of pending command.
+   * The vehicle already saw its own cancel. Radar cancels take priority. */
+  for (unsigned radar = 0; radar < 2; ++radar) {
+    for (unsigned queued = 0; queued < 2; ++queued) {
+      if (queued) receive(&hcan1, translated, (uint8_t[8]){0,0,0x40,2,0,0,0,0xEE});
+      else receive(&hcan1, acc, cut_in);
+      assert(acc_control_timeout == 0);
+      before = sent;
+      if (radar) {
+        receive(&hcan2, acc, cancel);
+        before += 2; /* mirror and unmodified cancel */
+        assert(destination == &hcan1 && last_tx.StdId == 0x343 && !memcmp(output, cancel, 8));
+      } else {
+        receive(&hcan1, acc, (uint8_t[8]){0,0,0x80,1,0,0,0,0xCF});
+        assert(acc_control_timeout == MAX_ACC_CONTROL_TIMEOUT);
+        receive(&hcan1, acc, cancel);
+      }
+      assert(sent == before && acc_control_timeout == MAX_ACC_CONTROL_TIMEOUT);
+      receive(&hcan2, acc, stock);
+      assert(sent == before + 2 && last_tx.StdId == 0x343 && !memcmp(output, stock, 8));
+    }
+  }
+
+  /* No free mailbox. The original radar cancel must survive the backlog. */
+  receive(&hcan1, acc, cut_in);
+  hcan1.free = 0;
+  before = sent;
+  receive(&hcan2, acc, cancel);
+  assert(sent == before && acc_control_timeout == MAX_ACC_CONTROL_TIMEOUT);
+  hcan1.free = 3;
+  process_can(0, false);
+  assert(sent == before + 1 && last_tx.StdId == 0x343 && !memcmp(output, cancel, 8));
 }
 
 static void test_diagnostics(void)
@@ -223,6 +296,7 @@ int main(void)
   test_checkpoint_spacing();
   test_frames();
   test_acc_forwarding();
+  test_acc_cancel();
   test_diagnostics();
 #ifndef DEBUG
   assert(hiwdg.refreshes > 0);

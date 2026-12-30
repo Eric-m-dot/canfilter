@@ -31,7 +31,7 @@ The output time is when the HAL accepts a transmit request. The replay model com
 
 ## Findings and coverage
 
-Fault injection exposed a watchdog issue. After a CAN outage, an unused TIM6 heartbeat could allow one extra reload even if TIM6 had stopped for 40 ms. The same issue arose when the main loop first observed a delayed heartbeat. The callback now records its HAL tick. A heartbeat aged 40 ms or more sets `WD_NO_TIMER` and prevents reloading until a fresh interrupt arrives. The watchdog period, CAN filtering rules, flash layout and boot protocol are unchanged.
+Fault injection exposed a watchdog issue. After a CAN outage, an unused TIM6 heartbeat could allow one extra reload even if TIM6 had stopped for 40 ms. The same issue arose when the main loop first observed a delayed heartbeat. The callback now records its HAL tick. A heartbeat aged 40 ms or more sets `WD_NO_TIMER` and prevents reloading until a fresh interrupt arrives. The watchdog period, flash layout and boot protocol are unchanged.
 
 | Files | Checks and results |
 | --- | --- |
@@ -40,14 +40,22 @@ Fault injection exposed a watchdog issue. After a CAN outage, an unused TIM6 hea
 | `tests/test_saturation.c` | Both directions, 3 simulated mailboxes and 255 software queue slots per direction. Over 12,000 load cycles plus boundary tests, 384,777 arrivals produced 284,503 completions and 100,274 deliberately induced overflow drops per build. Verified each accepted submission in order, checked counters after each action and drained both queues. |
 | `tests/test_faults.c`, `tests/mocks/gateway_mock.h`, `gateway_fixture.h`, `tests/test_gateway.c` | Withheld RX interrupts and TX completions, injected mailbox aborts, bus-off, flash busy, HAL errors, stalled clocks and delayed service. Checked diagnostic flags, recovery and modeled reset counts through fault passthrough at boot 10. Reset timings use the 30, 40 and 60 kHz LSI calculations. |
 | `tests/test_maintenance.c`, existing `tests/test_configuration.c` | Interrupted a mirrored save, repaired the second copy, reloaded the retained journal across simulated watchdog and cold boots, and checked rejection after fatal maintenance errors. Existing tests passed for all 1,025 legacy occupancies and 134 simulated power cuts. |
-| `tests/run.py` | Nine C suites and eight replay tests passed in each host configuration. Seven capture parser tests and eight Python tool tests also passed. |
+| `tests/run.py` | Nine C suites and eleven replay tests passed in each host configuration. Seven capture parser tests and eight Python tool tests also passed. |
+
+## ACC regression checks
+
+The host tests in `test_control.c`, `test_gateway.c` and `test_replay.py` exercise the logic in `control.c`, `control.h` and `main.c`. Only synthetic examples belong in the repository.
+
+- **Hybrid indication.** A standard vehicle-side `0x245` with five bytes must pass the Toyota checksum calculated with length five. The original eight-byte hint remains supported. This latch only inhibits speed-lockout masking. It cannot identify a vehicle by itself. Corrupt short frames, other lengths, remote frames, extended frames and radar-side lookalikes cannot set the latch. A synthetic low-speed type 2 case exercises its effect.
+- **Initialization.** The old clock-based sequence replaced factory ACC data while lockout was 3. Automatic stock processing now preserves those frames, including across tick wrap and mode changes. This removes the former startup emulation for all platforms. The separate explicit direct and translated protocols keep their existing precedence.
+- **Cancellation.** A validated `0x343` with CANCEL_REQ (byte 3, bit 0, zero-based) releases both command sources and expires the reported command timer. Vehicle-side cancellation is already on that bus. A radar-side cancel keeps its payload and checksum even with a pending controller command. The optional mirror retains its normal capacity checks. A cut-in indication alone does not cancel. Tests cover repeated requests, invalid inputs, mailbox congestion and ordinary direct command expiry. This change cannot withdraw a transmission already given to a hardware mailbox.
 
 ## STM32F105 build results
 
 | Configuration | Bootstub bytes | Signed application bytes | First free address | Hardware watchdog linked |
 | --- | ---: | ---: | --- | --- |
-| Release | 9,540 | 19,284 | `0x08008B54` | Yes |
-| Debug | 9,540 | 19,268 | `0x08008B44` | No |
+| Release | 9,540 | 19,324 | `0x08008B7C` | Yes |
+| Debug | 9,540 | 19,240 | `0x08008B28` | No |
 
 Both builds passed `tests/check_images.py`, including the reserved settings pages and signed container layout. These use the existing development signing setup.
 

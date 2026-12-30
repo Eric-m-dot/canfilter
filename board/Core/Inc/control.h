@@ -21,9 +21,13 @@ typedef enum {
 
 typedef enum {
   CONTROL_FORWARD_ORIGINAL,
+  CONTROL_FORWARD_CANCEL,
   CONTROL_UPDATE_CHECKSUM,
   CONTROL_DIRECT_ALREADY_SENT
 } control_action;
+
+// Classic Toyota frame length includes the final checksum byte.
+uint8_t toyota_checksum(uint32_t id, const uint8_t *data, uint8_t length);
 
 // One gateway. The CAN and timer callbacks must serialize access to this state.
 void control_reset(void);
@@ -31,7 +35,8 @@ void control_expire_commands(void);
 void control_observe_vehicle(uint32_t id, const uint8_t *data, uint32_t dlc, uint32_t now);
 bool control_pre_collision_idle(uint32_t id, const uint8_t *data, uint32_t dlc, uint32_t now);
 control_queue_result control_queue_acc(const uint8_t data[8], uint32_t now);
-void control_observe_direct(uint32_t now);
+// Validated vehicle-side ACC. True only if a direct command is now active.
+bool control_observe_direct(const uint8_t data[8], uint32_t now);
 
 // Only changes the first seven bytes. The caller owns the Toyota checksum.
 control_action control_handle_acc(uint8_t data[8], uint32_t now, bool inhibited,

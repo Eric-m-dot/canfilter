@@ -40,26 +40,61 @@ static void expect_original(uint32_t now, bool inhibited)
 
 static void test_startup(void)
 {
-  uint8_t data[8] = {0};
+  const uint32_t times[] = {0, 200, 799, 800, 1800, 1801, 1999, 2000, UINT32_MAX, 1};
   control_reset();
   expect_original(100, false);
-  inputs(200, 0, false, true);
-  assert(control_handle_acc(data, 200, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
-  assert(data[2] == 1);
+  for (unsigned i = 0; i < sizeof(times)/sizeof(times[0]); ++i) {
+    inputs(times[i], 0, false, true);
+    expect_original(times[i], false); // Even a type 2 frame stays intact.
+  }
   inputs(300, 1, false, true);
   expect_original(300, false);
   inputs(500, 0, true, true);
   expect_original(500, false);
-  inputs(800, 0, false, true);
-  assert(control_handle_acc(data, 800, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
-  assert(data[2] == 0x41);
-  inputs(1900, 0, false, true);
-  assert(control_handle_acc(data, 1900, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
-  assert(data[2] == 0x43);
-  expect_original(2000, false);
+  // Removing the automatic startup sequence must not change the separate
+  // explicit controller protocol or send a duplicate direct command.
+  inputs(550, 0, false, true);
+  const uint8_t command[8] = {0, 1, 0x40};
+  uint8_t data[8];
+  assert(control_queue_acc(command, 550) == CONTROL_QUEUED);
+  memcpy(data, stock, 8);
+  assert(control_handle_acc(data, 551, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
+  assert(!memcmp(data, command, 7));
+  assert(control_observe_direct(stock, 552));
+  assert(control_handle_acc(data, 553, false, &defaults) == CONTROL_DIRECT_ALREADY_SENT);
+  control_expire_commands();
+  expect_original(554, false);
+  inputs(600, 0, false, false);
+  memcpy(data, stock, 8);
+  assert(control_handle_acc(data, 600, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
+}
+
+static void check_hybrid_hint(uint32_t now, bool hybrid)
+{
+  uint8_t data[8] = {0, 0, 0xA0, 0x20};
+  inputs(now, 1500, false, false);
+  assert(control_handle_acc(data, now + 1U, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
+  assert(data[2] == (hybrid ? 0x61 : 0x41) && data[3] == (hybrid ? 0x20 : 0));
+}
+
+static void test_hybrid_hint(void)
+{
+  const uint8_t hint[8] = {1, 2, 3, 4, 0x56};
+  const uint8_t bad[5] = {1, 2, 3, 4, 0x55};
+  assert(toyota_checksum(0x245, hint, 5) == hint[4]);
+  for (unsigned dlc = 0; dlc <= 8; ++dlc) {
+    control_reset();
+    control_observe_vehicle(0x245, hint, dlc, 1);
+    check_hybrid_hint(2, dlc == 5 || dlc == 8);
+  }
   control_reset();
-  inputs(10, 0, false, true);
-  expect_original(10, false);
+  control_observe_vehicle(0x245, bad, 5, 1);
+  check_hybrid_hint(2, false);
+  control_observe_vehicle(0x245, hint, 5, 52);
+  control_observe_vehicle(0x245, bad, 5, 53);
+  check_hybrid_hint(54, true);
+  control_reset();
+  check_hybrid_hint(56, false);
 }
 
 static void test_aging_and_source_changes(void)
@@ -76,7 +111,7 @@ static void test_aging_and_source_changes(void)
   assert(data[0] == 2 && data[2] == 0x1C && data[3] == 2);
   expect_original(1301, false); // Empty translated queue never drops a stock frame.
   assert(control_queue_acc(command, 1302) == CONTROL_QUEUED);
-  control_observe_direct(1303);
+  assert(control_observe_direct(stock, 1303));
   assert(control_queue_acc(command, 1304) == CONTROL_REJECTED);
   inputs(1400, 5000, true, false);
   assert(control_handle_acc(data, 1602, false, &defaults) == CONTROL_DIRECT_ALREADY_SENT);
@@ -141,7 +176,7 @@ static void test_pre_collision_priority(void)
   assert(control_queue_acc(stock, 1105) == CONTROL_REJECTED);
   inputs(1106, 5000, true, false);
   expect_original(1107, true);
-  control_observe_direct(1108);
+  assert(control_observe_direct(stock, 1108));
   expect_original(1109, true);
   uint8_t data[8] = {0};
   assert(control_handle_acc(data, 1110, false, &defaults) == CONTROL_FORWARD_ORIGINAL);
@@ -189,6 +224,7 @@ static void test_lead_and_wrap(void)
 int main(void)
 {
   test_startup();
+  test_hybrid_hint();
   test_aging_and_source_changes();
   test_fifo();
   test_input_gaps();

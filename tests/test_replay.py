@@ -72,6 +72,50 @@ class ReplayTests(unittest.TestCase):
                          [(499999, '000041000000008f'), (500000, '00008000000000ce')])
         self.assertEqual([f.timestamp_us for f in frames if f.can_id == 0x2A8], [200000, 400000])
 
+    def synthetic_acc(self, name, vehicle_frames, radar_frame, start_ms=0):
+        # Construct synthetic inputs only. Observe the genuine ACC frame separately
+        # from the optional mirror and any periodic status.
+        source = self.write(name, f'''(0) can0 0B4#0000000000000000
+(0) can0 1D2#0000000000000000
+(0) can0 1D3#0000000000000000
+(0) can1 283#0000000000008C
+(0) can1 344#0000010000000050
+{vehicle_frames}
+(0.010) can1 343#{radar_frame}
+''')
+        out = self.root / (name + '.out')
+        self.cli(source, '--start-ms', start_ms, '--output', out)
+        frames = [f for f in read_capture(out) if f.bus == 0]
+        self.assertEqual(sum(f.can_id == 0x2AA for f in frames), 1)
+        return [f.data.hex() for f in frames if f.can_id == 0x343]
+
+    def test_hybrid_frame_format(self):
+        # Low-speed type 2 puts the speed-lockout mask on the exercised path.
+        for i, (frame, hybrid) in enumerate([
+            ('can0 245#0102030456', True), ('can0 245#0102030457', False),
+            ('can0 245#01020304', False), ('can1 245#0102030456', False),
+            ('can0 00000245#0102030456', False), ('can0 245#R5', False),
+            ('can0 245#0102030405060708', True),
+        ]):
+            with self.subTest(frame=frame):
+                actual = self.synthetic_acc(f'hybrid{i}', '(0) ' + frame, '0000A0200000000E')
+                self.assertEqual(actual, ['00006120000000cf' if hybrid else '000041000000008f'])
+
+    def test_initialization_keeps_factory_payload(self):
+        for start in (0, 800, 1800, 5000):
+            with self.subTest(start=start):
+                payload = '1234000000000094'
+                actual = self.synthetic_acc(f'init{start}', '(0) can0 1D3#0060000000000000',
+                                            payload, start)
+                self.assertEqual(actual, [payload])
+
+    def test_cancel_does_not_claim_direct_control(self):
+        payload = '00504000000000de'
+        actual = self.synthetic_acc('cancel', '''(0.005) can0 343#0000400200000090
+(0.010) can0 343#000040010000008F
+(0.010) can0 343#000040010000008F''', payload)
+        self.assertEqual(actual, [payload])
+
     def test_timestamp_tolerance_only(self):
         path = self.write('input', '(1.000001) vehicle 010#AA\n')
         names = ['--interfaces', 'vehicle', 'radar']

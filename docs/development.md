@@ -19,9 +19,9 @@ Run from the repository root with Python 3, a C11 compiler, GNU Make, Arm GNU to
 
 ```sh
 python tests/run.py
-make -C board -j4 BUILD_DIR=build/phase3-release
-make -C board -j4 DEBUG=1 BUILD_DIR=build/phase3-debug
-python tests/check_images.py board/build/phase3-release board/build/phase3-debug
+make -C board -j4 BUILD_DIR=build/phase3-fixes-release
+make -C board -j4 DEBUG=1 BUILD_DIR=build/phase3-fixes-debug
+python tests/check_images.py board/build/phase3-fixes-release board/build/phase3-fixes-debug
 ```
 
 Keep build directories separate. The normal Makefile defaults are `board/build` for release and `board/build/debug` for debug. The commands above preserve any older outputs already in the default directory. The legacy Python flasher still looks in the default release directory. Do not mistake an older binary there for a new test build.
@@ -76,8 +76,8 @@ The [Phase 2 storage and recovery specification](phase2.md#storage-format) super
 ### CAN behavior under review
 
 - Valid classic CAN frames preserve identifier format, remote flag and length, including zero. DLC above eight is rejected. Local management and diagnostic addresses remain reserved.
-- External translated commands expire individually at 300 ms. A timer expiry or mode change clears pending commands. A missing translated command leaves the original radar frame intact. A valid direct command already present on the vehicle bus still suppresses a duplicate during its active window.
-- Speed uses hundredths of km/h. Translated and stock rewrites require fresh speed, cruise, lockout and both pre-collision streams within 500 ms. The startup sequence is confined to the first two seconds at zero speed with cruise inactive and no indicated radar fault or cut-in. These are provisional limits. The unintended synthetic lead path with `FAKELEAD` off was removed. The explicit option remains disabled by default.
+- External translated commands expire individually at 300 ms. A timer expiry or mode change clears pending commands. A missing translated command leaves the original radar frame intact. A valid direct non-cancel command already on the vehicle bus suppresses duplicates during its active window. A valid ACC cancel in either direction clears that window and the pending translation queue. A factory cancel always retains its original payload.
+- Speed uses hundredths of km/h. Translated and stock rewrites require fresh speed, cruise, lockout and both pre-collision streams within 500 ms. The automatic stock rewrite leaves initialization frames alone regardless of gateway uptime. A five-byte hybrid indication with a valid checksum or the original eight-byte indication inhibits speed-lockout masking until control reset. See the [ACC regression checks](phase3.md#acc-regression-checks). The unintended synthetic lead path with `FAKELEAD` off was removed. The explicit option remains disabled by default.
 - Radar pre-collision frames are no longer replaced or suppressed by the filter. A departure from either complete documented idle pattern inhibits ACC changes for five seconds. This conservative rule is not a validated AEB decoder. External transmitters can still send competing traffic directly onto the vehicle bus. Existing integrations relying on pre-collision substitution need review.
 - The optional mirror yields the last mailbox. A rewritten frame must be handed directly to a free mailbox. Under congestion the unchanged original takes the software queue instead. Data already in a hardware mailbox can still be delayed by arbitration or retransmission. Queue overflow can still drop frames. Measure these effects before drawing safety conclusions.
 

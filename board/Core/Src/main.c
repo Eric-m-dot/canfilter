@@ -282,18 +282,6 @@ static void MX_IWDG_Init(void);
 
 /* USER CODE END PFP */
 
-// Toyota Checksum algorithm
-static inline uint8_t toyota_checksum(int addr, uint8_t *dat, int len){
-  int cksum = 0;
-  for(int ii = 0; ii < (len - 1); ii++){
-    cksum = (cksum + dat[ii]);
-  }
-  cksum += len;
-  cksum += ((addr >> 8U) & 0xFF); // idh
-  cksum += ((addr) & 0xFF); // idl
-  return (uint8_t)(cksum & 0xFF);
-}
-
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
 void process_can(uint8_t can_number, bool tx_complete)
@@ -684,8 +672,7 @@ void can_rx(uint8_t can_number, uint32_t fifo)
           // A direct command is already on the vehicle bus.
           if (aeb_timeout >= MAX_AEB_TIMEOUT && RxData[7] == toyota_checksum(0x343, RxData, 8))
           {
-            control_observe_direct(now);
-            acc_control_timeout = 0;
+            acc_control_timeout = control_observe_direct(RxData, now) ? 0U : MAX_ACC_CONTROL_TIMEOUT;
           }
           continue;
         }
@@ -753,6 +740,8 @@ void can_rx(uint8_t can_number, uint32_t fifo)
             memcpy(candidate, RxData, sizeof(candidate));
             const control_action action = control_handle_acc(candidate, now,
                                                              aeb_timeout < MAX_AEB_TIMEOUT, &options);
+            if (action == CONTROL_FORWARD_CANCEL)
+              acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
             if (action == CONTROL_DIRECT_ALREADY_SENT)
               continue;
             if (action == CONTROL_UPDATE_CHECKSUM && can_queue_empty(out) &&

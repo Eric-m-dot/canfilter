@@ -16,6 +16,8 @@
 | Migration and rollover | Use a disposable fixture with a recoverable backup. Capture both raw pages after migration, simultaneous full pages, sequence wrap and mirror repair. Confirm the newest verified copy survives. | Pending |
 | Bootstub compatibility | Verify old and new loader/application combinations that support the same settings format. Verify an application-only update preserves both pages. Record the exact loader revision and container size. | Pending |
 | Interrupted saves | Power and watchdog interruptions during each erase, program and commit stage, including the gap between copies. Compare prior settings, loaded result and effective mode after reboot. | Pending |
+| Hybrid and initialization | Confirm the vehicle variant independently. Verify both supported lengths, checksum failures, cold and warm power sequencing, lockout transitions and unchanged factory initialization payloads. | Pending |
+| ACC cancellation | Observe both directions with independent timestamps. Check the next factory ACC after repeated cancels, stale translations, competing direct commands and mailbox congestion. | Pending |
 | Factory communication | Compare captured radar and pre-collision traffic with input, byte order, cadence and delivery under load. Check external controller coexistence, missing inputs and mode changes. | Pending |
 
 For comparisons with [offline replay](phase3.md), keep separate ingress and egress records on a common clock. Identify the source of each frame, controller revision, capture loss and clock offset. Compare on-wire ordering and timing separately from host submission order.
