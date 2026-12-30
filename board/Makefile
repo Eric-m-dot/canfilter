@@ -65,8 +65,12 @@ Core/Src/system_stm32f1xx.c \
 Drivers/STM32F1xx_HAL_Driver/Src/stm32f1xx_hal_iwdg.c
 
 C_SOURCES = Core/Src/main.c \
+Core/Src/can_queue.c \
 Core/Src/configuration.c \
 Core/Src/control.c \
+Core/Src/diagnostics.c \
+Core/Src/isotp.c \
+Core/Src/maintenance.c \
 Core/Src/operating_state.c \
 Core/Src/watchdog.c
 

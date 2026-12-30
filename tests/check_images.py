@@ -12,7 +12,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 FLASH = 0x08000000
 APP = 0x08004000
-CONFIG = 0x0803F800
+CONFIG = 0x0803F000
+CONFIG_END = 0x08040000
 SIGNATURE_SIZE = 128
 VERSION_RECORD = struct.pack("<4sI", b"VERS", 2)
 
@@ -36,6 +37,8 @@ def check_binary(path, base, limit):
     require(8 <= len(data) <= limit - base, f"{path} size outside flash region")
     require(symbols["g_pfnVectors"] == base, f"{path} vector table misplaced")
     require(symbols["_app_start"] == APP, f"{path} application address mismatch")
+    require(symbols["_config_start"] == CONFIG and symbols["_config_end"] == CONFIG_END,
+            f"{path} configuration reservation must cover the final two flash pages")
     stack, reset = struct.unpack_from("<II", data)
     require(stack == symbols["_estack"] == 0x2000FFF0, f"{path} initial stack mismatch")
     require(reset == (symbols["Reset_Handler"] | 1) and base < reset < base + len(data),
@@ -51,7 +54,11 @@ def check_build(folder, watchdog):
         require((name in symbols) == watchdog, f"{folder} unexpected linkage for {name}")
     require(len(signed) == len(raw) + len(VERSION_RECORD) + SIGNATURE_SIZE,
             "Wrong signing trailer size")
-    require(symbols["_config_start"] == CONFIG, "Configuration page misplaced")
+    require(len(signed) < 32768 and len(signed) % 4 == 0,
+            "Signed application exceeds the CAN loader's word-aligned size range")
+    for kib in (64, 128, 256):
+        require(APP + len(signed) <= FLASH + kib * 1024 - (CONFIG_END - CONFIG),
+                f"Signed application overlaps the configuration area on {kib} KiB flash")
     require(symbols["_image_end"] == APP + len(signed) <= CONFIG,
             "Signed application end disagrees with linker or overlaps configuration")
     require(struct.unpack_from("<I", signed)[0] == len(signed) - SIGNATURE_SIZE,

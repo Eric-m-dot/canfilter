@@ -1,4 +1,3 @@
-import signal
 import struct
 import sys
 import os
@@ -33,39 +32,30 @@ class BootLoaderHandle(object):
   def __init__(self, panda):
     self.panda = panda
 
-  def transact(self, dat):
-    panda_isotp_send(self.panda, 1, dat, 0, recvaddr=2)
-
-    def _handle_timeout(signum, frame):
-      # will happen on reset
-      raise Exception("timeout")
-
-    signal.signal(signal.SIGALRM, _handle_timeout)
-    signal.alarm(1)
-    try:
-      ret = panda_isotp_recv(self.panda, 2, 0, sendaddr=1, subaddr=None, bs=1, st=20)
-    finally:
-      signal.alarm(0)
-
-    return ret
+  def transact(self, dat, timeout=0):
+    # Bound both the initial flow-control wait and the final reply. The
+    # process-wide SIGALRM used by the old client is unavailable on Windows.
+    deadline = time.monotonic() + (timeout or 1.0)
+    isotp_send(self.panda, dat, 1, 0, recvaddr=2, deadline=deadline)
+    return isotp_recv(self.panda, 2, 0, sendaddr=1, bs=1, st=20, deadline=deadline)
 
   def controlWrite(self, request_type, request, value, index, data, timeout=0):
     # ignore data in reply, panda doesn't use it
     return self.controlRead(request_type, request, value, index, 0, timeout)
 
   def controlRead(self, request_type, request, value, index, length, timeout=0):
-    dat = struct.pack("HHBBHHH", 0, 0, request_type, request, value, index, length)
-    return self.transact(dat)
+    dat = struct.pack("<HHBBHHH", 0, 0, request_type, request, value, index, length)
+    return self.transact(dat, timeout)
 
   def bulkWrite(self, endpoint, data, timeout=0):
     if len(data) > 0x10:
       raise ValueError("Data must not be longer than 0x10")
-    dat = struct.pack("HH", endpoint, len(data)) + data
-    return self.transact(dat)
+    dat = struct.pack("<HH", endpoint, len(data)) + data
+    return self.transact(dat, timeout)
 
   def bulkRead(self, endpoint, length, timeout=0):
-    dat = struct.pack("HH", endpoint, 0)
-    return self.transact(dat)
+    dat = struct.pack("<HH", endpoint, 0)
+    return self.transact(dat, timeout)
 
 class FilterHandle(object):
   def __init__(self, panda):
@@ -94,6 +84,14 @@ class CanFilter(object):
 
   @staticmethod
   def flash(panda, fw=None):
+    # The installed loader may predate the two-page reservation. Reject a
+    # malformed or oversized transfer before resetting or unlocking the board.
+    with open(DEFAULT_FW_FN if fw is None else fw, "rb") as image:
+      code = image.read(32768)
+    if (len(code) < 16 + 128 or len(code) >= 32768 or len(code) % 4 or
+        struct.unpack_from("<I", code)[0] != len(code) - 128):
+      raise ValueError("Invalid signed image length for the STM32F105 CAN loader")
+
     # set heartbeat_engaged=True, all controls_allowed will be set to false in 3 seconds
     panda.send_heartbeat(True)
 
@@ -107,31 +105,27 @@ class CanFilter(object):
     # confirm flasher is present
     print("flash: check flasher is present")
     fr = handle.controlRead(Panda.REQUEST_IN, 0xb0, 0, 0, 0xc)
-    assert fr[4:8] == b"\xde\xad\xd0\x0d"
+    if fr[4:8] != b"\xde\xad\xd0\x0d":
+      raise RuntimeError("CAN loader did not respond as expected")
 
-    # unlock flash
-    print("flash: unlocking")
-    handle.controlWrite(Panda.REQUEST_IN, 0xb1, 0, 0, b'', timeout=2)
+    def checked_write(command, value=0):
+      reply = handle.controlWrite(Panda.REQUEST_IN, command, value, 0, b'', timeout=2)
+      if len(reply) != 12 or reply[1] != 0xff or reply[2] != command:
+        raise RuntimeError(f"CAN loader rejected operation {command:#x}")
+      return reply
 
-    # erase size
-    print("flash: erasing")
-    if fw is None:
-      fw = DEFAULT_FW_FN
-    code = open(fw, "rb").read()
-    handle.controlWrite(Panda.REQUEST_IN, 0xb3, len(code), 0, b'', timeout=10)
-
-    # flash over EP2
-    STEP = 0x10
-    print("flash: flashing {} bytes".format(len(code)))
-    for i in range(0, len(code), STEP):
-      pct = 100 * i // len(code)
-      sys.stdout.write(f"\rflash: {pct}% ")
-      handle.bulkWrite(2, code[i:i + STEP], timeout=5)
+    try:
+      checked_write(0xb1)
+      checked_write(0xb3, len(code))
+      for i in range(0, len(code), 16):
+        sys.stdout.write(f"\rflash: {100 * i // len(code)}% ")
+        if handle.bulkWrite(2, code[i:i + 16], timeout=5):
+          raise RuntimeError(f"CAN loader rejected firmware at byte {i}")
+    finally:
+      locked = checked_write(0xb4)
+    if struct.unpack_from("<I", locked, 8)[0] != 0x08004000 + len(code):
+      raise RuntimeError("CAN loader reported an incomplete transfer")
     sys.stdout.write("\rflash: 100%\n")
-
-    # lock flash
-    print("flash: locking")
-    handle.controlWrite(Panda.REQUEST_IN, 0xb4, 0, 0, b'', timeout=2)
 
     # reset
     print("flash: resetting")

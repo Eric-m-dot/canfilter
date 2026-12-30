@@ -1,13 +1,13 @@
 # STM32F105 development
 
-Work on `development`. The reference commit on `master` is `5a19bfb`. The target remains the STM32F105RCT6 board and its existing bootstub. No target hardware was connected for this change.
+Work on `development`. The reference commit on `master` is `5a19bfb`. The target remains the STM32F105RCT6 board with the existing boot protocol. No target hardware was connected for this change.
 
 ## Roadmap
 
 | Phase | Work | Status |
 | --- | --- | --- |
-| 1. Firmware reliability | Watchdog, reset causes, settings bounds and persistence, actual passthrough, ACC command age, pre-collision preservation, initial regression tests | Implemented for bench review. Full-page updates stop at capacity. |
-| 2. Architecture | Extend the operating state module and separate diagnostics, CAN queues and transport from main. Evaluate redundant storage and power interruption before changing allocation. | The minimum maintenance gate and separate configuration, control and watchdog modules were brought forward to prevent writes from CAN interrupts. |
+| 1. Firmware reliability | Watchdog, reset causes, settings bounds and persistence, actual passthrough, ACC command age, pre-collision preservation, initial regression tests | Phase 1 reference at `873eeaf`. Phase 2 supersedes its single-page storage. |
+| 2. Architecture | Separate CAN queues, diagnostics, transport and maintenance. Implement two-page settings, migration and update bounds. | [Implemented and host-tested](phase2.md). Physical validation is pending. |
 | 3. Automated validation | Add capture replay, long-running queue saturation, interrupt scheduling and fault injection. Compare against known-good factory captures and supported controller versions. | Host tests already exercise the individual modules and actual application callbacks. No physical timing conclusions follow from those tests. |
 | 4. System validation | Measure watchdog recovery, flash timing and end-to-end CAN behavior on the existing STM32F105. | [Bench record](bench.md) pending. |
 
@@ -19,16 +19,20 @@ Run from the repository root with Python 3, a C11 compiler, GNU Make, Arm GNU to
 
 ```sh
 python tests/run.py
-make -C board -j4 BUILD_DIR=build/phase1-release
-make -C board -j4 DEBUG=1 BUILD_DIR=build/phase1-debug
-python tests/check_images.py board/build/phase1-release board/build/phase1-debug
+make -C board -j4 BUILD_DIR=build/phase2-release
+make -C board -j4 DEBUG=1 BUILD_DIR=build/phase2-debug
+python tests/check_images.py board/build/phase2-release board/build/phase2-debug
 ```
 
 Keep build directories separate. The normal Makefile defaults are `board/build` for release and `board/build/debug` for debug. The commands above preserve any older outputs already in the default directory. The legacy Python flasher still looks in the default release directory. Do not mistake an older binary there for a new test build.
 
 Both configurations retain the project's existing development signing setup. “Release” selects the firmware build options, including the independent watchdog. It provides no production signing assurance. The image check examines container contents, symbol addresses, sizes and watchdog linkage. Actual bootstub acceptance remains a bench test.
 
-## Phase 1 results
+## Phase 2 results
+
+See the [Phase 2 report](phase2.md) for image sizes, test coverage and upgrade restrictions. The reproduction commands above use the current branch.
+
+## Phase 1 results (historical)
 
 | Files | Change and verification |
 | --- | --- |
@@ -63,17 +67,7 @@ References from ST include the [STM32F105 datasheet, table 25](https://www.st.co
 
 ### Settings and maintenance
 
-The F105RCT6 configuration page spans `0x0803F800` through `0x0803FFFF`. It holds 1,024 two-byte records. The last halfword starts at `0x0803FFFE`. The scan never reads `0x08040000`. The linker reserves the page, checks the extra 136 bytes added by signing and excludes the bootstub's retained RAM from normal allocation. At runtime the reported 64, 128 or 256 KiB flash size determines the page. An overlapping image or unknown size produces a layout fault. Smaller variants still require independent RAM and boot compatibility checks.
-
-The existing 16-bit little-endian feature format and mask `0x007C` remain. Empty storage selects `0x0064`. An invalid trailing word is skipped when an earlier valid value exists. A gap followed by data or entirely invalid data causes fault passthrough. A torn word that happens to form another valid mask is undetectable in the legacy format.
-
-* Temporary requests apply immediately without changing flash. Invalid bits or save selectors are rejected. Fault passthrough takes precedence over configuration.
-* Persistent requests are for an isolated, acknowledged bench bus only. The initial policy accepts requests from 2 s until just before 60 s after startup, provided no operational traffic has appeared on either interface since boot. Explicit management and diagnostic exchanges are excluded. A stationary vehicle is not sufficient. Silence does not prove physical isolation.
-* Only one save may be pending. The receive callback records it. Main waits for the next healthy checkpoint, rejects busy queues, hardware mailboxes, CAN errors or unfinished diagnostic traffic, and enters maintenance. A second check precedes flash unlock. Interrupt-context writes are rejected. The firmware never refreshes the watchdog inside a flash operation.
-* Unchanged settings require no write. A successful append requires HAL success, readback and relocking. Only a confirmed save applies the new active features. On failure the old runtime settings remain. A lock error, layout error or corrupt page forces fault passthrough. Check stored state after any uncertain write or reset.
-* Full pages return `FULL` for changed settings. The application deliberately does not erase the only valid copy. A host-only rollover experiment checks erase failures, partial erases and the loss window after erase. A watchdog reset does not itself erase flash. Interruption during programming or erasure can compromise storage.
-
-**Phase 2 storage decision.** The measured build sizes leave space in the 256 KiB layout for another 2 KiB page at `0x0803F000`. This address is not allocated to configuration yet. The existing loader erases by image size and also supports sector erasure. An older image or external programmer can overwrite either page. Before migration, check both erase paths, every supported flash density, downgrade behavior and linker bounds. Evaluate versioned records with sequence numbers, integrity checks and a final commit marker. Verify the new copy before reclaiming an old page. Test power cuts at each write and erase boundary, sequence wrap, and wear distribution.
+The [Phase 2 storage and recovery specification](phase2.md#storage-format) supersedes the original one-page layout. Phase 1 used the last 2 KiB page with one 16-bit mask per entry and stopped at capacity. The old allocation and test results remain available at commit `873eeaf`.
 
 ### CAN behavior under review
 

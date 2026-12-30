@@ -33,8 +33,12 @@
 #include "gitversion.h"
 #endif
 #include "control.h"
+#include "can_queue.h"
+#include "diagnostics.h"
+#include "isotp.h"
 #include "watchdog.h"
 #include "operating_state.h"
+#include "maintenance.h"
 
 #define F_ACC_SPEED_LOCKOUT   (1 << 2)
 #define F_LOW_SPEED_LEAD      (1 << 3)
@@ -125,20 +129,7 @@ bool debug_ring_ready = false;
 
 uint8_t crash_state;
 
-/* ISO TP */
-#define ISOTP_BUF_SIZE 0x110
-
-uint8_t isotp_rx_buf[ISOTP_BUF_SIZE];
-uint8_t* isotp_rx_ptr = NULL;
-int isotp_rx_remain = 0;
-
-uint8_t isotp_tx_buf[ISOTP_BUF_SIZE];
-uint8_t* isotp_tx_ptr = NULL;
-int isotp_tx_remain = 0;
-int isotp_tx_index = 0;
-uint8_t isotp_tx_bs = 0;
-uint8_t isotp_tx_st = 0;
-uint32_t isotp_tx_tick = 0;
+static IsoTp diagnostic_link;
 
 extern uint32_t reserved_sram[4];
 extern int _app_start[];
@@ -255,93 +246,18 @@ void hexdump(const void *a, int l) {
   dbg_puts("\n");
 }
 
-typedef struct {
-  uint32_t Id;
-  bool extended;
-  bool remote;
-  uint8_t Size;
-  uint8_t Data[8];
-} CANMessage;
+static CanQueue can_queues[2];
 
-typedef struct {
-  volatile uint32_t w_ptr;
-  volatile uint32_t r_ptr;
-  uint32_t fifo_size;
-  CANMessage *elems;
-} can_ring;
-
-#define can_buffer(x, size) \
-  CANMessage elems_##x[size]; \
-  can_ring can_##x = { .w_ptr = 0, .r_ptr = 0, .fifo_size = (size), .elems = (CANMessage*)&(elems_##x) };
-
-can_buffer(tx1_q, 0x100)
-can_buffer(tx2_q, 0x100)
-
-can_ring *can_queues[] = {&can_tx1_q, &can_tx2_q};
-
-// ********************* interrupt safe queue *********************
-bool can_pop(can_ring *q, CANMessage *elem) {
-  bool ret = 0;
-
+static bool can_push(CanQueue *queue, const CANMessage *frame)
+{
   ENTER_CRITICAL();
-  if (q->w_ptr != q->r_ptr) {
-    *elem = q->elems[q->r_ptr];
-    if ((q->r_ptr + 1U) == q->fifo_size) {
-      q->r_ptr = 0;
-    } else {
-      q->r_ptr += 1U;
-    }
-    ret = 1;
-  }
+  bool accepted = can_queue_push(queue, frame);
+  if (!accepted) ++can_overflow_cnt;
   EXIT_CRITICAL();
-
-  return ret;
-}
-
-bool can_push(can_ring *q, CANMessage *elem) {
-  bool ret = false;
-  uint32_t next_w_ptr;
-
-  ENTER_CRITICAL();
-  if ((q->w_ptr + 1U) == q->fifo_size) {
-    next_w_ptr = 0;
-  } else {
-    next_w_ptr = q->w_ptr + 1U;
-  }
-  if (next_w_ptr != q->r_ptr) {
-    q->elems[q->w_ptr] = *elem;
-    q->w_ptr = next_w_ptr;
-    ret = true;
-  }
-  EXIT_CRITICAL();
-  if (!ret) {
-    can_overflow_cnt++;
-    #ifdef DEBUG
-      dbg_puts("can_push failed!\n");
-    #endif
-  }
-  return ret;
-}
-
-uint32_t can_slots_empty(can_ring *q) {
-  uint32_t ret = 0;
-
-  ENTER_CRITICAL();
-  if (q->w_ptr >= q->r_ptr) {
-    ret = q->fifo_size - 1U - q->w_ptr + q->r_ptr;
-  } else {
-    ret = q->r_ptr - q->w_ptr - 1U;
-  }
-  EXIT_CRITICAL();
-
-  return ret;
-}
-
-void can_clear(can_ring *q) {
-  ENTER_CRITICAL();
-  q->w_ptr = 0;
-  q->r_ptr = 0;
-  EXIT_CRITICAL();
+#ifdef DEBUG
+  if (!accepted) dbg_puts("can_push failed!\n");
+#endif
+  return accepted;
 }
 
 CAN_HandleTypeDef *can_handles[] = {&hcan1, &hcan2};
@@ -398,7 +314,7 @@ void process_can(uint8_t can_number, bool tx_complete)
 
   while (HAL_CAN_GetTxMailboxesFreeLevel(handle))
   {
-    if (!can_pop(can_queues[can_number], &to_send))
+    if (!can_queue_pop(&can_queues[can_number], &to_send))
       break;
 
     TxHeader.IDE = to_send.extended ? CAN_ID_EXT : CAN_ID_STD;
@@ -418,40 +334,66 @@ void process_can(uint8_t can_number, bool tx_complete)
   EXIT_CRITICAL();
 }
 
-void isotp_tx()
+static DiagnosticSnapshot diagnostic_snapshot(void)
 {
-  while (isotp_tx_remain > 0 && isotp_tx_bs > 0)
-  {
-    // 2: Consecutive frame (CF)
-    // A frame containing subsequent data for a multi-frame packet
-    CANMessage tx = {0};
-    tx.Size = 8;
-    tx.Id = CAN_FILTER_ISOTP_TX;
-    tx.Data[0] = 0x20 | (isotp_tx_index & 0xF);
-    int chunk = isotp_tx_remain < 7 ? isotp_tx_remain : 7;
-    memcpy(tx.Data + 1, isotp_tx_ptr, chunk);
-    isotp_tx_remain -= chunk;
-    isotp_tx_ptr += chunk;
-    isotp_tx_index ++;
-    can_send_errs += can_push(can_queues[0], &tx) ? 0U: 1U;
+  DiagnosticSnapshot snapshot = {
+    .operation = operation, .revision = gitversion,
+    .boot_flags = boot_flags, .boot_count = boot_count, .blocked = watchdog.blocked,
+    .crash_state = operation.mode == STATE_NORMAL ? crash_state : CRASH_STATE_PASSTHRU,
+    .can1 = (uint8_t)HAL_CAN_GetState(&hcan1), .can2 = (uint8_t)HAL_CAN_GetState(&hcan2),
+    .uptime_ms = HAL_GetTick(), .acc = acc_control_timeout, .aeb = aeb_timeout,
+    .pcs = pre_collision_timeout, .pcs2 = pre_collision_2_timeout,
+    .rx_errors = can_rx_errs, .send_errors = can_send_errs, .received = can_rx_cnt,
+    .transmitted = can_tx_cnt, .completed = can_txd_cnt, .errors = can_err_cnt,
+    .overflows = can_overflow_cnt,
+  };
+  return snapshot;
+}
 
-    // block size
-    if (--isotp_tx_bs == 0) {
-      break;
-    }
-    // separate time
-    else if (isotp_tx_st > 0) {
-      // in milliseconds
-      if (isotp_tx_st <= 0x7F) {
-        isotp_tx_tick = HAL_GetTick() + isotp_tx_st;
-      }
-      // 100 to 900 microseconds
-      else if (isotp_tx_st >= 0xF1 && isotp_tx_st <= 0xF9) {
-        isotp_tx_tick = HAL_GetTick() + 1U;  // round sub-ms to the next tick
-      }
-      break;
-    }
+static size_t read_log(uint8_t *out, size_t capacity)
+{
+  ring_buffer *q = &ring_buffer_debug;
+  size_t length = 0;
+  ENTER_CRITICAL();
+  while (q->w_ptr_tx != q->r_ptr_tx && length < capacity) {
+    out[length++] = q->elems_tx[q->r_ptr_tx];
+    q->r_ptr_tx = (q->r_ptr_tx + 1U) % q->tx_fifo_size;
   }
+  EXIT_CRITICAL();
+  return length;
+}
+
+static const uint8_t *application_signature(void)
+{
+  /* The signed image ends at a linker-defined address. Only use the length
+     word if it points precisely to its fixed-size signature trailer. */
+#ifdef GATEWAY_HOST_TEST
+  size_t bytes = sizeof(_app_start);
+#else
+  extern const uint8_t _image_end;
+  size_t bytes = (uintptr_t)&_image_end - (uintptr_t)_app_start;
+#endif
+  if (bytes < DIAGNOSTIC_SIGNATURE_BYTES + 16U ||
+      (uint32_t)_app_start[0] != bytes - DIAGNOSTIC_SIGNATURE_BYTES) return NULL;
+  return (const uint8_t *)_app_start + bytes - DIAGNOSTIC_SIGNATURE_BYTES;
+}
+
+static size_t isotp_on_message(const uint8_t *request, size_t length,
+                               uint8_t *response, size_t capacity)
+{
+  if (!length) return 0;
+  DiagnosticSnapshot snapshot = diagnostic_snapshot();
+  const uint8_t *signature = request[0] == 1U ? application_signature() : NULL;
+  return diagnostic_reply(&snapshot, request[0], read_log, signature, response, capacity);
+}
+
+static bool send_diagnostic(const uint8_t data[8])
+{
+  CANMessage tx = {.Id = CAN_FILTER_ISOTP_TX, .Size = 8};
+  memcpy(tx.Data, data, sizeof(tx.Data));
+  if (can_push(&can_queues[0], &tx)) return true;
+  ++can_send_errs;
+  return false;
 }
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
@@ -487,86 +429,16 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     aeb_timeout += 10U;
   }
 
-  if ((int32_t)(HAL_GetTick() - isotp_tx_tick) >= 0) {
-    isotp_tx();
-  }
+  isotp_poll(&diagnostic_link, HAL_GetTick(), send_diagnostic);
 
-  if (operation.mode == STATE_NORMAL && can_rx_cnt != 0U && operation.result != SAVE_PENDING)
-  {
-    // 5Hz
-    if (++ status_tick_count >= 20 && can_slots_empty(can_queues[0]) > 1U)
-    {
+  if (operation.mode == STATE_NORMAL && can_rx_cnt != 0U && operation.result != SAVE_PENDING) {
+    if (status_tick_count < 20U) ++status_tick_count;
+    if (status_tick_count == 20U && can_queue_available(&can_queues[0]) > 1U) {
       status_tick_count = 0;
-
-      // status
-      CANMessage to_fwd = {0};
-      to_fwd.Size = CAN_FILTER_SIZE;
-      to_fwd.Id = CAN_FILTER_STATE;
-
-      /*
-      BO_ 680 CAN_FILTER_STATE: 8 XXX
-      SG_ CAN2_STATUS : 0|3@1+ (1,0) [0|7] "" XXX
-      SG_ CAN1_STATUS : 3|3@1+ (1,0) [0|7] "" XXX
-      SG_ CRASH_STATE : 7|2@0+ (1,0) [0|3] "" XXX
-      SG_ CAN_RX_ERR : 15|8@0+ (1,0) [0|255] "" XXX
-      SG_ CAN_SEND_ERR : 23|8@0+ (1,0) [0|255] "" XXX
-      SG_ CAN_ERR : 31|8@0+ (1,0) [0|255] "" XXX
-      SG_ CAN_OVERFLOW : 39|8@0+ (1,0) [0|255] "" XXX
-      SG_ UPTIME_SECONDS : 47|16@0+ (1,0) [0|65535] "" XXX
-      SG_ ACC_CONTROL_TIMEOUT : 60|5@0+ (1,0) [0|255] "" XXX
-      SG_ AEB_TIMEOUTS : 61|1@0+ (1,0) [0|1] "" XXX
-      SG_ PRE_COLLI_TIMEOUTS : 62|1@0+ (1,0) [0|1] "" XXX
-      SG_ PRE_COLLI_2_TIMEOUTS : 63|1@0+ (1,0) [0|1] "" XXX
-      */
-
-      // crash state
-      to_fwd.Data[0] = crash_state << 6;
-
-      // reset, ready, listening, sleep pending, sleep active, error
-      // 3 and above treated as error
-      HAL_CAN_StateTypeDef status;
-
-      // can1 status
-      status = HAL_CAN_GetState(&hcan1);
-      to_fwd.Data[0] |= status << 3;
-
-      // can2 status
-      status = HAL_CAN_GetState(&hcan2);
-      to_fwd.Data[0] |= status;
-
-      to_fwd.Data[1] = can_rx_errs & 0xFF;
-      to_fwd.Data[2] = can_send_errs & 0xFF;
-      to_fwd.Data[3] = can_err_cnt & 0xFF;
-      to_fwd.Data[4] = can_overflow_cnt & 0xFF;
-
-      // uptime, 18 hours at most
-      uint16_t uptime = (uint16_t)(HAL_GetTick() / 1000U);
-      to_fwd.Data[5] = (uptime & 0xFF00) >> 8;
-      to_fwd.Data[6] = (uptime & 0xFF);
-
-      // acc_control_timeout / 10, max 30
-      to_fwd.Data[7] = (uint8_t)(acc_control_timeout / 10U);
-
-      // !(aeb_timeout < MAX_AEB_TIMEOUT)
-      if (!(aeb_timeout < MAX_AEB_TIMEOUT))
-      {
-        to_fwd.Data[7] |= (1 << 5);
-      }
-
-      // !(pre_collision_timeout < MAX_AEB_CONTROL_TIMEOUT)
-      if (!(pre_collision_timeout < MAX_AEB_CONTROL_TIMEOUT))
-      {
-        to_fwd.Data[7] |= (1 << 6);
-      }
-
-      // !(pre_collision_2_timeout < MAX_AEB_CONTROL_TIMEOUT)
-      if (!(pre_collision_2_timeout < MAX_AEB_CONTROL_TIMEOUT))
-      {
-        to_fwd.Data[7] |= (1 << 7);
-      }
-
-      can_send_errs += can_push(can_queues[0], &to_fwd) ? 0U : 1U;
-
+      DiagnosticSnapshot snapshot = diagnostic_snapshot();
+      CANMessage status = {.Id = CAN_FILTER_STATE, .Size = CAN_FILTER_SIZE};
+      diagnostic_status(&snapshot, status.Data, MAX_AEB_TIMEOUT, MAX_AEB_CONTROL_TIMEOUT);
+      if (!can_push(&can_queues[0], &status)) ++can_send_errs;
       process_can(0, false);
     }
   }
@@ -631,7 +503,6 @@ static WatchdogSample sample_health(void)
   };
   for (unsigned bus = 0; bus < 2; ++bus) {
     CAN_HandleTypeDef *can = can_handles[bus];
-    can_ring *queue = can_queues[bus];
     if (HAL_CAN_GetState(can) != HAL_CAN_STATE_LISTENING ||
         (can->Instance->ESR & CAN_ESR_BOFF) != 0U) {
       sample.can_ready = false;
@@ -640,7 +511,7 @@ static WatchdogSample sample_health(void)
     sample.io[bus].pending = HAL_CAN_GetRxFifoFillLevel(can, CAN_RX_FIFO0) ||
                              HAL_CAN_GetRxFifoFillLevel(can, CAN_RX_FIFO1);
     sample.io[bus + 2U].completed = tx_done[bus];
-    sample.io[bus + 2U].pending = queue->w_ptr != queue->r_ptr ||
+    sample.io[bus + 2U].pending = !can_queue_empty(&can_queues[bus]) ||
                                 HAL_CAN_GetTxMailboxesFreeLevel(can) != 3U;
   }
   return sample;
@@ -650,17 +521,19 @@ static bool gateway_idle(const WatchdogSample *sample)
 {
   return sample->can_ready && !sample->flash_busy &&
          !sample->io[0].pending && !sample->io[1].pending &&
-         !sample->io[2].pending && !sample->io[3].pending && !isotp_tx_remain &&
-         !isotp_rx_remain && can_err_cnt == 0 && can_rx_errs == 0;
+         !sample->io[2].pending && !sample->io[3].pending &&
+         !isotp_busy(&diagnostic_link) && can_err_cnt == 0 && can_rx_errs == 0;
 }
 
 bool configuration_write_permitted(void)
 {
   ENTER_CRITICAL();
   WatchdogSample sample = sample_health();
-  bool allowed = operation.mode == STATE_MAINTENANCE && !operation.traffic_seen &&
-                 sample.now < BENCH_END_MS && gateway_idle(&sample) &&
-                 sample.now - watchdog.last_feed < WD_PROGRESS_MS;
+  bool allowed = operation.mode == STATE_MAINTENANCE && bench_window(&operation, sample.now) &&
+                 gateway_idle(&sample) && sample.now - watchdog.last_feed <= FLASH_START_BUDGET_MS;
+#ifndef GATEWAY_HOST_TEST
+  allowed = allowed && LL_RCC_HSI_IsReady();
+#endif
   EXIT_CRITICAL();
   return allowed;
 }
@@ -678,10 +551,9 @@ static void service_gateway(void)
       reset_crash_state();
     }
   }
-  /* Service a pending save immediately after a healthy checkpoint.
-     Reject a busy bus instead of scheduling an unexpected write later. */
+  /* Each flash step needs a fresh healthy checkpoint, including after erase. */
   bool save = (healthy || watchdog.blocked) &&
-              maintenance_begin(&operation, sample.now, healthy && gateway_idle(&sample));
+              maintenance_begin(&operation, sample.now, healthy, gateway_idle(&sample));
   EXIT_CRITICAL();
 
   if (save) {
@@ -691,146 +563,6 @@ static void service_gateway(void)
     control_reset();
     acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
     EXIT_CRITICAL();
-  }
-}
-
-void isotp_tx_start()
-{
-  isotp_tx_ptr = isotp_tx_buf;
-  isotp_tx_index = 1;
-  isotp_tx_bs = 0;
-  if (isotp_tx_remain <= 0 || isotp_tx_remain > (int)sizeof(isotp_tx_buf) - 0x10)
-    return;
-
-  if (isotp_tx_remain <= 7)
-  {
-    // 0: Single frame (SF)
-    // The single frame transferred contains the complete payload of up to 7 bytes
-    // (normal addressing) or 6 bytes (extended addressing)
-
-    CANMessage tx = {0};
-    tx.Size = 8;
-    tx.Id = CAN_FILTER_ISOTP_TX;
-    tx.Data[0] = (uint8_t)isotp_tx_remain;
-    memcpy(tx.Data + 1, isotp_tx_ptr, isotp_tx_remain);
-    can_send_errs += can_push(can_queues[0], &tx) ? 0U: 1U;
-    isotp_tx_remain = 0;
-  }
-  else
-  {
-    // 1: First frame (FF)
-    // The first frame of a longer multi-frame message packet, used when more
-    // than 6/7 bytes of data segmented must be communicated. The first frame
-    // contains the length of the full packet, along with the initial data.
-
-    CANMessage tx = {0};
-    tx.Size = 8;
-    tx.Id = CAN_FILTER_ISOTP_TX;
-    // type | high 4bits of length
-    tx.Data[0] = (uint8_t)(0x10 | (isotp_tx_remain >> 8));
-    // low 8 bits of length
-    tx.Data[1] = isotp_tx_remain & 0xFF;
-    memcpy(tx.Data + 2, isotp_tx_ptr, 6);
-    isotp_tx_remain -= 6;
-    isotp_tx_ptr += 6;
-    can_send_errs += can_push(can_queues[0], &tx) ? 0U: 1U;
-  }
-}
-
-int isotp_on_message(uint8_t* rx_buf, int len, uint8_t* tx_buf, int tx_size)
-{
-  if (len < 1) return 0;
-  uint8_t type = rx_buf[0];
-  switch (type)
-  {
-    // log
-    case 0x00:
-      {
-        int log_size = 0;
-        ring_buffer* q = &ring_buffer_debug;
-        ENTER_CRITICAL();
-        while (q->w_ptr_tx != q->r_ptr_tx && log_size < tx_size)
-        {
-          tx_buf[log_size++] = q->elems_tx[q->r_ptr_tx];
-          q->r_ptr_tx = (q->r_ptr_tx + 1U) % q->tx_fifo_size;
-        }
-        EXIT_CRITICAL();
-        return log_size;
-      }
-      break;
-
-    // signature
-    case 0x01:
-      {
-        char * code = (char*)_app_start;
-        int code_len = _app_start[0];
-        (void)memcpy(tx_buf, &code[code_len], 128);
-        return 128;
-      }
-      break;
-
-    // state
-    case 0x02:
-      {
-        uint8_t* p = tx_buf;
-        // version, crash_state, features
-        *p = (uint8_t)0x01; p += sizeof(uint8_t);
-        *p++ = operation.mode == STATE_NORMAL ? crash_state : CRASH_STATE_PASSTHRU;
-        uint16_t features = operation.features;
-        (void)memcpy(p, &features, sizeof(features)); p += sizeof(features);
-
-        // gitversion
-        (void)memcpy(p, gitversion, sizeof(gitversion)); p += sizeof(gitversion);
-
-        // uptime
-        uint32_t uptime = HAL_GetTick();
-        (void)memcpy(p, &uptime, sizeof(uptime)); p += sizeof(uptime);
-
-        // counters
-        (void)memcpy(p, &acc_control_timeout, sizeof(acc_control_timeout)); p += sizeof(acc_control_timeout);
-        (void)memcpy(p, &aeb_timeout, sizeof(aeb_timeout)); p += sizeof(aeb_timeout);
-        (void)memcpy(p, &pre_collision_timeout, sizeof(pre_collision_timeout)); p += sizeof(pre_collision_timeout);
-        (void)memcpy(p, &pre_collision_2_timeout, sizeof(pre_collision_2_timeout)); p += sizeof(pre_collision_2_timeout);
-        (void)memcpy(p, &can_rx_errs, sizeof(uint32_t)); p += sizeof(uint32_t);
-        (void)memcpy(p, &can_send_errs, sizeof(uint32_t)); p += sizeof(uint32_t);
-        (void)memcpy(p, &can_rx_cnt, sizeof(uint32_t)); p += sizeof(uint32_t);
-        (void)memcpy(p, &can_tx_cnt, sizeof(uint32_t)); p += sizeof(uint32_t);
-        (void)memcpy(p, &can_txd_cnt, sizeof(uint32_t)); p += sizeof(uint32_t);
-        (void)memcpy(p, &can_err_cnt, sizeof(uint32_t)); p += sizeof(uint32_t);
-        (void)memcpy(p, &can_overflow_cnt, sizeof(uint32_t)); p += sizeof(uint32_t);
-
-        // can states
-        HAL_CAN_StateTypeDef state = HAL_CAN_GetState(&hcan1);
-        *p = (uint8_t)state; p += sizeof(uint8_t);
-        state = HAL_CAN_GetState(&hcan2);
-        *p = (uint8_t)state; p += sizeof(uint8_t);
-        *p++ = 0;
-        *p++ = 0;
-
-        return (int)(p - tx_buf);
-      }
-      break;
-
-    // Independent health response. Preserve the legacy 0x02 length.
-    case 0x03:
-      if (tx_size < 12) return 0;
-      tx_buf[0] = 1;
-      tx_buf[1] = boot_flags;
-      tx_buf[2] = boot_count;
-      tx_buf[3] = (uint8_t)operation.mode;
-      tx_buf[4] = (uint8_t)operation.loaded;
-      tx_buf[5] = operation.result;
-      tx_buf[6] = operation.sequence;
-      tx_buf[7] = watchdog.blocked;
-      tx_buf[8] = (uint8_t)operation.features;
-      tx_buf[9] = (uint8_t)(operation.features >> 8);
-      tx_buf[10] = (uint8_t)operation.requested;
-      tx_buf[11] = (uint8_t)(operation.requested >> 8);
-      return 12;
-
-    default:
-      tx_buf[0] = 0xFF;
-      return 1;
   }
 }
 
@@ -918,9 +650,14 @@ void can_rx(uint8_t can_number, uint32_t fifo)
       continue;
     }
 
-    if (!diagnostic) operation.traffic_seen = true;
     // Explicit diagnostics remain available in fault or passthrough.
-    if (standard_data && (operation.mode == STATE_NORMAL || diagnostic))
+    if (diagnostic) {
+      isotp_input(&diagnostic_link, RxData, HAL_GetTick(), isotp_on_message, send_diagnostic);
+      continue;
+    }
+
+    operation.traffic_seen = true;
+    if (standard_data && operation.mode == STATE_NORMAL)
     {
       const uint16_t features = operation.features;
       if (can_number == 0)
@@ -967,104 +704,6 @@ void can_rx(uint8_t can_number, uint32_t fifo)
         {
           control_observe_vehicle(RxHeader.StdId, RxData, RxHeader.DLC, now);
         }
-        // ISOTP_RX
-        else if (RxHeader.StdId == CAN_FILTER_ISOTP_RX && RxHeader.DLC == 8)
-        {
-          uint8_t type = RxData[0] & 0xF0;
-          // 3: Flow control frame (FC)
-          // the response from the receiver, acknowledging a First-frame segment.
-          // It lays down the parameters for the transmission of further consecutive frames.
-          if (type == (0x3 << 4))
-          {
-            // RxData[0] & 0xF : FC flag (0: Clear to send, 1: Wait, 2: Overflow)
-            // RxData[1]       : Block size
-            // RxData[2]       : ST
-            uint8_t fc = RxData[0] & 0x0F;
-            isotp_tx_st = RxData[2];
-            isotp_tx_tick = 0;
-            if (RxData[1] == 0) {
-              isotp_tx_st = 0;
-              isotp_tx_bs = 0xFF;
-            }
-            else {
-              isotp_tx_bs = RxData[1];
-            }
-
-            // clear to send
-            if (fc == 0) {
-              isotp_tx();
-            }
-            // wait
-            else if (fc == 1) {
-              // pause sending
-              isotp_tx_bs = 0;
-            }
-            // overflow
-            else if (fc == 2) {
-              // abort sending
-              isotp_tx_remain = 0;
-            }
-          }
-          // 2: Consecutive frame (CF)
-          // A frame containing subsequent data for a multi-frame packet
-          else if (type == (0x2 << 4))
-          {
-            if (isotp_rx_remain > 0)
-            {
-              memcpy(isotp_rx_ptr, RxData + 1, 7);
-              isotp_rx_ptr += 7;
-              isotp_rx_remain -= 7;
-
-              // full message recevied
-              if (isotp_rx_remain <= 0)
-              {
-                // call on message
-                int len = (int)(isotp_rx_ptr - isotp_rx_buf) + isotp_rx_remain;
-                isotp_tx_remain = isotp_on_message(isotp_rx_buf, len, isotp_tx_buf, sizeof(isotp_tx_buf) - 0x10);
-                isotp_rx_remain = 0;
-                isotp_tx_start();
-              }
-            }
-          }
-          // 1: First frame (FF)
-          // The first frame of a longer multi-frame message packet, used when more
-          // than 6/7 bytes of data segmented must be communicated. The first frame
-          // contains the length of the full packet, along with the initial data.
-          else if (type == (0x1 << 4))
-          {
-            int len = (RxData[0] & 0xF) << 8 | RxData[1];
-            isotp_rx_remain = 0;
-            if (len < 8 || len > 256) continue;
-            isotp_rx_ptr = isotp_rx_buf;
-            memcpy(isotp_rx_ptr, RxData + 2, 6);
-            // bounds check
-            isotp_rx_ptr += 6;
-            isotp_rx_remain = len - 6;
-
-            CANMessage tx = {0};
-            tx.Size = 8;
-            tx.Id = CAN_FILTER_ISOTP_TX;
-            // 3: Flow control frame (FC)
-            tx.Data[0] = (0x3 << 4);
-            memset(tx.Data + 3, 0xAA, 5);
-            can_send_errs += can_push(can_queues[0], &tx) ? 0U: 1U;
-          }
-          // 0: Single frame (SF)
-          // The single frame transferred contains the complete payload of up to 7 bytes
-          // (normal addressing) or 6 bytes (extended addressing)
-          else if (type == (0x0 << 4))
-          {
-            int len = RxData[0] & 0xF;
-            isotp_rx_remain = 0;
-            if (len < 1 || len > 7) continue;
-            // call on message
-            isotp_tx_remain = isotp_on_message(RxData + 1, len, isotp_tx_buf, sizeof(isotp_tx_buf) - 0x10);
-            isotp_tx_start();
-          }
-
-          // no forward
-          continue;
-        }
       }
       else
       // can 1
@@ -1091,15 +730,15 @@ void can_rx(uint8_t can_number, uint32_t fifo)
           {
             // The optional mirror must not take the last free mailbox.
             process_can(fwd_can, false);
-            can_ring *out = can_queues[fwd_can];
-            if ((features & F_MIRROR_ACC_MSG) && out->r_ptr == out->w_ptr &&
+            CanQueue *out = &can_queues[fwd_can];
+            if ((features & F_MIRROR_ACC_MSG) && can_queue_empty(out) &&
                 HAL_CAN_GetTxMailboxesFreeLevel(can_handles[fwd_can]) > 1U)
             {
               to_fwd.Size = 8;
               to_fwd.Id = CAN_FILTER_ACC_CONTROL_COPY;
               memcpy(to_fwd.Data, RxData, 7);
               to_fwd.Data[7] = toyota_checksum(CAN_FILTER_ACC_CONTROL_COPY, to_fwd.Data, 8);
-              can_send_errs += can_push(can_queues[fwd_can], &to_fwd) ? 0U : 1U;
+              can_send_errs += can_push(out, &to_fwd) ? 0U : 1U;
               process_can(fwd_can, false);
             }
             const control_options options = {
@@ -1114,14 +753,14 @@ void can_rx(uint8_t can_number, uint32_t fifo)
                                                              aeb_timeout < MAX_AEB_TIMEOUT, &options);
             if (action == CONTROL_DIRECT_ALREADY_SENT)
               continue;
-            if (action == CONTROL_UPDATE_CHECKSUM && out->r_ptr == out->w_ptr &&
+            if (action == CONTROL_UPDATE_CHECKSUM && can_queue_empty(out) &&
                 HAL_CAN_GetTxMailboxesFreeLevel(can_handles[fwd_can]) > 0U)
             {
               to_fwd.Id = RxHeader.StdId;
               to_fwd.Size = 8;
               memcpy(to_fwd.Data, candidate, 7);
               to_fwd.Data[7] = toyota_checksum(0x343, candidate, 8);
-              if (can_push(can_queues[fwd_can], &to_fwd)) {
+              if (can_push(out, &to_fwd)) {
                 process_can(fwd_can, false);
                 continue;
               }
@@ -1191,7 +830,7 @@ void can_rx(uint8_t can_number, uint32_t fifo)
     to_fwd.remote = RxHeader.RTR == CAN_RTR_REMOTE;
     to_fwd.Id = to_fwd.extended ? RxHeader.ExtId : RxHeader.StdId;
     if (!to_fwd.remote) memcpy(to_fwd.Data, RxData, to_fwd.Size);
-    can_send_errs += can_push(can_queues[fwd_can], &to_fwd) ? 0U : 1U;
+    can_send_errs += can_push(&can_queues[fwd_can], &to_fwd) ? 0U : 1U;
   } // while (true)
 
   process_can(fwd_can, false);
@@ -1238,15 +877,7 @@ int main(void)
 
   debug_ring_ready = false;
 
-  // isotp
-  isotp_rx_ptr = NULL;
-  isotp_rx_remain = 0;
-  isotp_tx_ptr = NULL;
-  isotp_tx_remain = 0;
-  isotp_tx_index = 0;
-  isotp_tx_bs = 0;
-  isotp_tx_st = 0;
-  isotp_tx_tick = 0;
+  isotp_reset(&diagnostic_link);
 
   boot_flags = reset_flags(RCC->CSR);
   __HAL_RCC_CLEAR_RESET_FLAGS();
@@ -1393,7 +1024,7 @@ int main(void)
     process_can(0, false);
     process_can(1, false);
     service_gateway();
-    HAL_Delay(MAIN_LOOP_DELAY_MS);
+    HAL_Delay(operation.mode == STATE_MAINTENANCE ? 1U : MAIN_LOOP_DELAY_MS);
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */

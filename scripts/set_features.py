@@ -41,6 +41,10 @@ if __name__ == "__main__":
   previous = CanFilter.get_health(p)['request_sequence']
   CanFilter.set_features(p, features, save)
   deadline = time.monotonic() + 1.0
+  # Keep the bus idle during a possible two-page erase and mirror repair.
+  if save:
+    time.sleep(0.20)
+  warning = ' A copy may have committed. Check the boot load result and active settings after restart.' if save else ''
   while time.monotonic() < deadline:
     time.sleep(0.03)
     status = CanFilter.get_health(p)
@@ -49,8 +53,8 @@ if __name__ == "__main__":
     if status['request_sequence'] != (previous + 1) % 256 or status['requested_features'] != features:
       sys.exit('Another configuration request intervened. Check the active settings.')
     if status['request_status'] != ('OK' if save else 'TEMPORARY') or status['active_features'] != features:
-      sys.exit(f"Configuration unconfirmed ({status['request_status']}). Active mode {status['mode']}.")
+      sys.exit(f"Configuration unconfirmed ({status['request_status']}). Active mode {status['mode']}.{warning}")
     print(f"{status['request_status']}   Active mode {status['mode']}")
     break
   else:
-    sys.exit('No configuration acknowledgement. Check the active settings.')
+    sys.exit('No configuration acknowledgement. Check the active settings.' + warning)

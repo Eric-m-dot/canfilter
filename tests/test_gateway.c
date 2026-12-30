@@ -98,6 +98,26 @@ static void test_maintenance(void)
   assert(operation.mode == STATE_FAULT && writes == 2);
 }
 
+static void test_checkpoint_spacing(void)
+{
+  operation_start(&operation, DEFAULT_FEATURES, CONFIG_OK, 1);
+  ticks = BENCH_SETTLE_MS;
+  watchdog_start(&watchdog, ticks);
+  request(F_FORCE_PASSTHRU, 1);
+  mock_result = CONFIG_PENDING;
+  unsigned before = writes;
+  checkpoint();
+  assert(writes == before + 1 && operation.mode == STATE_MAINTENANCE);
+  ticks += FLASH_START_BUDGET_MS + 1U;
+  assert(!configuration_write_permitted());
+  service_gateway(); /* No new TIM6 heartbeat yet. */
+  assert(writes == before + 1 && operation.result == SAVE_PENDING);
+  mock_result = CONFIG_OK;
+  checkpoint();
+  assert(writes == before + 2 && operation.mode == STATE_PASSTHROUGH);
+  assert(operation.result == CONFIG_OK);
+}
+
 static void test_frames(void)
 {
   static const uint8_t data[8] = {0x12,0x34,0x56,0x78,0x9A,0xBC,0xDE,0xFF};
@@ -160,6 +180,15 @@ static void test_diagnostics(void)
 {
   uint8_t result[256], query = 2;
   assert(isotp_on_message(&query,1,result,256) == 60);
+  assert(!memcmp(result + 4, gitversion, sizeof(gitversion)));
+  assert(result[56] == HAL_CAN_STATE_LISTENING && result[57] == HAL_CAN_STATE_LISTENING);
+  query = 1;
+  _app_start[0] = -1;
+  assert(!isotp_on_message(&query,1,result,256));
+  _app_start[0] = (int)(sizeof(_app_start) - DIAGNOSTIC_SIGNATURE_BYTES);
+  memset((uint8_t *)_app_start + _app_start[0], 0x55, DIAGNOSTIC_SIGNATURE_BYTES);
+  assert(isotp_on_message(&query,1,result,256) == DIAGNOSTIC_SIGNATURE_BYTES);
+  assert(result[0] == 0x55 && result[DIAGNOSTIC_SIGNATURE_BYTES - 1U] == 0x55);
   operation_start(&operation, F_FORCE_PASSTHRU, CONFIG_OK, 2);
   boot_flags = reset_flags(1U << 29);
   boot_count = 2;
@@ -170,7 +199,18 @@ static void test_diagnostics(void)
   assert(output[2] == 1 && output[3] == 8 && output[4] == 2 && output[5] == STATE_PASSTHROUGH);
   receive(&hcan1, frame, (uint8_t[8]){0x30});
   process_can(0,false);
-  assert(output[0] == 0x21 && output[3] == F_FORCE_PASSTHRU && isotp_tx_remain == 0);
+  assert(output[0] == 0x21 && output[3] == F_FORCE_PASSTHRU && !isotp_busy(&diagnostic_link));
+  /* A truncated request used to keep gateway_idle false indefinitely. */
+  receive(&hcan1, frame, (uint8_t[8]){0x10,8,3});
+  process_can(0,false);
+  assert(output[0] == 0x30 && isotp_busy(&diagnostic_link));
+  ticks += ISOTP_TIMEOUT_MS;
+  HAL_TIM_PeriodElapsedCallback(&htim6);
+  assert(!isotp_busy(&diagnostic_link));
+  uint32_t previous = sent;
+  receive(&hcan1, frame, (uint8_t[8]){0x21});
+  process_can(0,false);
+  assert(sent == previous);
 }
 
 int main(void)
@@ -180,6 +220,7 @@ int main(void)
   hcan2 = (CAN_HandleTypeDef){&b,3};
   watchdog_start(&watchdog,0);
   test_maintenance();
+  test_checkpoint_spacing();
   test_frames();
   test_acc_forwarding();
   test_diagnostics();

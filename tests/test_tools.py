@@ -5,6 +5,7 @@ import io
 import runpy
 import struct
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch, Mock
 
@@ -19,6 +20,61 @@ def health(seq=0, result=128, mode=1, flags=0, active=0x64, requested=0):
 
 
 class DiagnosticTests(unittest.TestCase):
+    def test_loader_transport_deadline(self):
+        panda = Mock()
+        loader = client.BootLoaderHandle(panda)
+        with patch.object(client.time, 'monotonic', side_effect=[1.0, 3.1]):
+            with self.assertRaises(TimeoutError):
+                loader.controlRead(0xc0, 0xb0, 0, 0, 12, timeout=2)
+        # Flow control then a two-frame reply using the actual client transport.
+        data = bytes.fromhex('ffffb04f deadd00d 00400008')
+        panda.can_recv.side_effect = [
+            [(2, 0, bytes([0x30]) + bytes(7), 0)],
+            [(2, 0, bytes([0x10, 12]) + data[:6], 0)],
+            [(2, 0, bytes([0x21]) + data[6:] + bytes(1), 0)],
+        ]
+        self.assertEqual(loader.controlRead(0xc0, 0xb0, 0, 0, 12), data)
+
+    def test_update_acknowledgement_and_relock(self):
+        payload = struct.pack('<I', 20) + bytes(144)
+        for failure in (None, 'erase', 'write', 'lock', 'length'):
+            commands = []
+            def ack(_, command, *args, **kwargs):
+                commands.append(command)
+                reply = bytearray(12)
+                rejected = (failure, command) in [('erase', 0xb3), ('lock', 0xb4)]
+                reply[1] = 0 if rejected else 0xff
+                reply[2] = command
+                if failure != 'length':
+                    struct.pack_into('<I', reply, 8, 0x08004000 + len(payload))
+                return reply
+            loader = Mock()
+            loader.controlRead.return_value = bytes(4) + bytes.fromhex('deadd00d')
+            loader.controlWrite.side_effect = ack
+            loader.bulkWrite.return_value = b'error' if failure == 'write' else b''
+            with tempfile.TemporaryDirectory() as tmp, patch.object(client, 'BootLoaderHandle', return_value=loader), \
+                    patch.object(client.time, 'sleep'), contextlib.redirect_stdout(io.StringIO()):
+                image = Path(tmp) / 'input.bin'
+                image.write_bytes(payload)
+                if failure:
+                    with self.assertRaises(RuntimeError):
+                        client.CanFilter.flash(Mock(), image)
+                    self.assertEqual(commands, [0xb1, 0xb3, 0xb4])
+                else:
+                    client.CanFilter.flash(Mock(), image)
+                    self.assertEqual(commands, [0xb1, 0xb3, 0xb4, 0xd8])
+                    self.assertEqual(loader.bulkWrite.call_count, 10)
+
+    def test_invalid_firmware_rejected_before_device_access(self):
+        panda = Mock()
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'input.bin'
+            for contents in (b'', bytes(32768), struct.pack('<I', 4100) + bytes(256)):
+                image.write_bytes(contents)
+                with self.assertRaises(ValueError):
+                    client.CanFilter.flash(panda, image)
+                self.assertEqual(panda.mock_calls, [])
+
     def test_health(self):
         panda = Mock()
         data = health(255, 8, 4, 0x09, 0x10, 0x24)
@@ -59,7 +115,7 @@ class DiagnosticTests(unittest.TestCase):
                 runpy.run_path(str(ROOT / 'scripts/set_features.py'), run_name='__main__')
                 return output.getvalue()
         self.assertIn('PASSTHROUGH', apply([health(255), health(0, 129), health(0, 0, 2, 0, 16, 16)]))
-        with self.assertRaisesRegex(SystemExit, 'DENIED'):
+        with self.assertRaisesRegex(SystemExit, 'DENIED.*copy may have committed'):
             apply([health(), health(1, 130, requested=16)])
         with self.assertRaisesRegex(SystemExit, 'intervened'):
             apply([health(), health(2, 0, 2, 0, 16, 16)])

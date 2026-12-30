@@ -14,7 +14,10 @@ CASES = {
     'watchdog': ['watchdog'],
     'configuration': ['configuration'],
     'control': ['control'],
-    'gateway': ['watchdog', 'operating_state', 'control'],
+    'flash_layout': [],
+    'maintenance': ['configuration', 'maintenance', 'operating_state'],
+    'transport': ['isotp', 'can_queue', 'diagnostics'],
+    'gateway': ['watchdog', 'operating_state', 'maintenance', 'control', 'isotp', 'can_queue', 'diagnostics'],
 }
 
 
@@ -52,7 +55,7 @@ def run():
                           '-o', str(exe)])
                 if debug:
                     flags.append('-DDEBUG=1')
-                if name == 'configuration':
+                if 'configuration' in modules:
                     flags.append('-DCONFIGURATION_HOST_TEST')
                 sources = [CORE / 'Src' / (module + '.c') for module in modules]
                 subprocess.run([cc, *flags, f'-I{CORE / "Inc"}', f'-I{TESTS / "mocks"}',

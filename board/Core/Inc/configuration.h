@@ -20,17 +20,19 @@ typedef enum ConfigResult {
   CONFIG_VERIFY_ERROR = 9,
   CONFIG_LOCK_ERROR = 10,
   CONFIG_RECOVERED = 11,
-  CONFIG_CONTEXT_ERROR = 12
+  CONFIG_CONTEXT_ERROR = 12,
+  CONFIG_PENDING = 13
 } ConfigResult;
 
 bool configuration_valid(uint16_t value);
 
-/* Only OK and RECOVERED return a value. RECOVERED skips an invalid tail. */
+/* Only OK and RECOVERED return a value. RECOVERED can indicate a missing mirror. */
 ConfigResult configuration_load(uint16_t *value);
 
-/* Implemented by the gateway. Recheck after scanning, immediately before unlocking. */
+/* Implemented by the gateway. Recheck before every erase and program. */
 bool configuration_write_permitted(void);
-/* Maintenance only. A full page is retained intact, even on a failed save. */
+/* Maintenance only. One erase OR one record per healthy checkpoint. Call again
+ * with the same value on CONFIG_PENDING. OK confirms two verified copies. */
 ConfigResult configuration_save(uint16_t value);
 
 #endif

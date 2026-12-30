@@ -1,6 +1,13 @@
-// flasher state variables
-uint32_t *prog_ptr = NULL;
-bool unlocked = false;
+#include "flash_layout.h"
+
+_Static_assert(FLASH_BASE == FLASH_LAYOUT_BASE && APP_START_ADDRESS == FLASH_LAYOUT_APP,
+               "Inconsistent application base");
+_Static_assert(FLASH_PAGE_SIZE == FLASH_LAYOUT_PAGE_BYTES, "Unexpected flash page size");
+
+// The program window is empty until a successful size-based erase.
+static uint32_t prog_addr;
+static uint32_t prog_end;
+static bool unlocked;
 uint32_t can_rx = 0;
 uint32_t can_tx = 0;
 uint32_t can_txd = 0;
@@ -30,69 +37,53 @@ typedef union _USB_Setup {
 }
 USB_Setup_TypeDef;
 
-bool flash_is_locked(void) {
-  return (FLASH->CR & FLASH_CR_LOCK);
+static bool flash_is_locked(void) {
+  return (FLASH->CR & FLASH_CR_LOCK) != 0U;
 }
 
-void flash_unlock(void) {
-  HAL_FLASH_Unlock();
-}
-
-void flash_lock(void) {
-  HAL_FLASH_Lock();
-}
-
-bool flash_erase_size(uint16_t size, bool unlocked) {
-  // max 32k
-  if (unlocked && size < 32768U) {
-    int pages = (size + FLASH_PAGE_SIZE - 1) /FLASH_PAGE_SIZE;
-    FLASH_EraseInitTypeDef erase;
-    erase.TypeErase = FLASH_TYPEERASE_PAGES;
-    erase.PageAddress = APP_START_ADDRESS;
-    erase.NbPages = pages;
-    uint32_t PageError;
-    if (HAL_FLASHEx_Erase(&erase, &PageError) != HAL_OK)
-    {
-        Error_Handler();
-    }
-
-    while (FLASH->SR & FLASH_SR_BSY);
-    return true;
+static bool flash_lock(void) {
+  unlocked = false;
+  prog_end = 0U;
+  if (HAL_FLASH_Lock() != HAL_OK || !flash_is_locked()) {
+    (void)HAL_FLASH_Lock();
+    return false;
   }
-  return false;
+  return true;
 }
 
-/*
-bool flash_erase_sector(uint8_t sector, bool unlocked) {
-  // don't erase the bootloader(sector 0)
-  if (sector != 0 && sector < 12 && unlocked) {
-    // 1 sector is 16k, for 105, page is 2k
-    #define SECTOR_SIZE (16 * 1024)
-    uint32_t fst_page = sector * SECTOR_SIZE / FLASH_PAGE_SIZE;
-    FLASH_EraseInitTypeDef erase;
-    erase.TypeErase = FLASH_TYPEERASE_PAGES;
-    erase.PageAddress = FLASH_BASE + fst_page * FLASH_PAGE_SIZE;
-    erase.NbPages = SECTOR_SIZE / FLASH_PAGE_SIZE;
-    #undef SECTOR_SIZE
-
-    uint32_t PageError;
-    if (HAL_FLASHEx_Erase(&erase, &PageError) != HAL_OK)
-    {
-        Error_Handler();
-    }
-
-    //while (FLASH->SR & FLASH_SR_BSY);
-    return true;
+static bool flash_unlock(void) {
+  prog_end = 0U;
+  prog_addr = APP_START_ADDRESS;
+  if (flash_config_start(LL_GetFlashSize()) == 0U ||
+      HAL_FLASH_Unlock() != HAL_OK || flash_is_locked()) {
+    (void)flash_lock();
+    return false;
   }
-  return false;
-}
-*/
-
-void flash_write_word(void *prog_ptr, uint32_t data) {
-  HAL_FLASH_Program(TYPEPROGRAM_WORD, (uint32_t)prog_ptr, data);
+  unlocked = true;
+  return true;
 }
 
-void flush_write_buffer(void) { }
+static bool flash_erase_size(uint16_t size) {
+  uint32_t pages = flash_update_pages(LL_GetFlashSize(), size);
+  if (!unlocked || flash_is_locked() || !pages || size < 16U + RSANUMBYTES) {
+    (void)flash_lock();
+    return false;
+  }
+
+  FLASH_EraseInitTypeDef erase = {
+    .TypeErase = FLASH_TYPEERASE_PAGES,
+    .PageAddress = APP_START_ADDRESS,
+    .NbPages = pages
+  };
+  uint32_t page_error = 0U;
+  if (HAL_FLASHEx_Erase(&erase, &page_error) != HAL_OK || page_error != UINT32_MAX) {
+    (void)flash_lock();
+    return false;
+  }
+  prog_addr = APP_START_ADDRESS;
+  prog_end = APP_START_ADDRESS + size;
+  return true;
+}
 
 int usb_cb_control_msg(USB_Setup_TypeDef *setup, uint8_t *resp) {
   int resp_len = 0;
@@ -103,10 +94,9 @@ int usb_cb_control_msg(USB_Setup_TypeDef *setup, uint8_t *resp) {
   resp[0] = 0xff;
   resp[2] = setup->b.bRequest;
   resp[3] = ~setup->b.bRequest;
-  *((uint32_t **)&resp[8]) = (uint32_t*)prog_ptr;
+  memcpy(resp + 8, &prog_addr, sizeof(prog_addr));
   resp_len = 0xc;
 
-  uint16_t size;
   switch (setup->b.bRequest) {
     // **** 0xb0: flasher echo
     case 0xb0:
@@ -115,37 +105,22 @@ int usb_cb_control_msg(USB_Setup_TypeDef *setup, uint8_t *resp) {
 
     // **** 0xb1: unlock flash
     case 0xb1:
-      if (flash_is_locked()) {
-        flash_unlock();
-        resp[1] = 0xff;
-      }
-      unlocked = true;
-      prog_ptr = (uint32_t*)APP_START_ADDRESS;
+      if (flash_unlock()) resp[1] = 0xff;
       break;
 
-/*
-    // **** 0xb2: erase sector
+    // Sector erase remains unsupported. It cannot express our reserved pages.
     case 0xb2:
-      sec = setup->b.wValue.w;
-      if (flash_erase_sector(sec, unlocked)) {
-        resp[1] = 0xff;
-      }
+      (void)flash_lock();
       break;
-*/
 
     // **** 0xb3: erase size
     case 0xb3:
-      size = setup->b.wValue.w;
-      if (flash_erase_size(size, unlocked)) {
-        resp[1] = 0xff;
-      }
+      if (flash_erase_size(setup->b.wValue.w)) resp[1] = 0xff;
       break;
 
     // **** 0xb4: lock flash
     case 0xb4:
-      flush_write_buffer();
-      flash_lock();
-      resp[1] = 0xff;
+      if (flash_lock()) resp[1] = 0xff;
       break;
 
     // **** 0xd1: enter bootloader mode
@@ -171,31 +146,54 @@ int usb_cb_control_msg(USB_Setup_TypeDef *setup, uint8_t *resp) {
   return resp_len;
 }
 
-void usb_cb_ep2_out(void *usbdata, int len, bool hardwired) {
-  UNUSED(hardwired);
-  for (int i = 0; i < len/4; i++) {
-    flash_write_word(prog_ptr, *(uint32_t*)(usbdata+(i*4)));
-    prog_ptr++;
+static bool usb_cb_ep2_out(const uint8_t *data, uint32_t bytes) {
+  if (!unlocked || flash_is_locked() ||
+      !flash_block_fits(LL_GetFlashSize(), prog_end, prog_addr, bytes)) {
+    (void)flash_lock();
+    return false;
   }
+  for (uint32_t i = 0U; i < bytes; i += 4U) {
+    uint32_t word;
+    memcpy(&word, data + i, sizeof(word));
+    if (HAL_FLASH_Program(FLASH_TYPEPROGRAM_WORD, prog_addr, word) != HAL_OK) {
+      (void)flash_lock();
+      return false;
+    }
+    prog_addr += 4U;
+  }
+  return true;
 }
 
 
 int spi_cb_rx(uint8_t *data, int len, uint8_t *data_out) {
-  UNUSED(len);
+  if (len < 4) return 0;
   int resp_len = 0;
   switch (data[0]) {
     case 0:
       // control transfer
-      resp_len = usb_cb_control_msg((USB_Setup_TypeDef *)(data+4), data_out);
+      if (len == 4 + (int)sizeof(USB_Setup_TypeDef)) {
+        USB_Setup_TypeDef setup;
+        memcpy(&setup, data + 4, sizeof(setup));
+        resp_len = usb_cb_control_msg(&setup, data_out);
+      }
       break;
     case 2:
       // ep 2, flash!
-      usb_cb_ep2_out(data+4, data[2], 0);
+      if (data[3] != 0U || len - 4 != data[2]) {
+        (void)flash_lock();
+        data_out[0] = 1U;
+        return 1;
+      }
+      if (!usb_cb_ep2_out(data + 4, data[2])) {
+        data_out[0] = 1U;
+        return 1;
+      }
       break;
   }
   return resp_len;
 }
 
+#ifndef FLASH_LAYOUT_HOST_TEST
 #define CAN_BL_INPUT 0x1
 #define CAN_BL_OUTPUT 0x2
 
@@ -265,8 +263,9 @@ void CAN1_RX0_IRQHandler(void) {
           isotp_buf_ptr += 7;
           isotp_buf_remain -= 7;
         }
-        if (isotp_buf_remain <= 0) {
+        if (isotp_buf_remain <= 0 && isotp_buf_ptr != NULL) {
           int len = isotp_buf_ptr - isotp_buf + isotp_buf_remain;
+          isotp_buf_ptr = NULL;
 
           // call the function
           memset(isotp_buf_out, 0, ISOTP_BUF_SIZE);
@@ -293,11 +292,11 @@ void CAN1_RX0_IRQHandler(void) {
         int len = ((dat[0]&0xF)<<8) | dat[1];
 
         // setup buffer
-        isotp_buf_ptr = isotp_buf;
-        memcpy(isotp_buf_ptr, dat+2, 6);
-
-        if (len < (ISOTP_BUF_SIZE-0x10)) {
-          isotp_buf_ptr += 6;
+        isotp_buf_ptr = NULL;
+        isotp_buf_remain = 0;
+        if (len > 7 && len < (ISOTP_BUF_SIZE-0x10)) {
+          memcpy(isotp_buf, dat+2, 6);
+          isotp_buf_ptr = isotp_buf + 6;
           isotp_buf_remain = len-6;
         }
 
@@ -414,4 +413,5 @@ void soft_flasher_start(void) {
     HAL_Delay(1000);
   }
 }
+#endif /* FLASH_LAYOUT_HOST_TEST */
 

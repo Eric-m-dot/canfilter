@@ -1,6 +1,6 @@
 #include "operating_state.h"
 
-static OperatingState selected_mode(uint16_t value)
+OperatingState selected_mode(uint16_t value)
 {
   return (value & F_FORCE_PASSTHRU) ? STATE_PASSTHROUGH : STATE_NORMAL;
 }
@@ -14,7 +14,7 @@ void operation_start(volatile Operation *op, uint16_t initial, ConfigResult load
              ? selected_mode(initial) : STATE_FAULT;
 }
 
-static bool bench_window(const volatile Operation *op, uint32_t uptime_ms)
+bool bench_window(const volatile Operation *op, uint32_t uptime_ms)
 {
   /* A persistent request is for an isolated bench only. Any operational
      traffic closes this window for the rest of the boot, even at zero speed. */
@@ -30,6 +30,8 @@ void operation_request(volatile Operation *op, uint16_t value, uint8_t persist,
   }
   op->sequence++;
   op->requested = value;
+  op->request_ms = uptime_ms;
+  op->steps = 0;
   if (persist > 1U || !configuration_valid(value)) {
     op->result = CONFIG_INVALID;
   } else if (op->mode == STATE_FAULT || op->mode == STATE_INITIALIZING) {
@@ -41,31 +43,4 @@ void operation_request(volatile Operation *op, uint16_t value, uint8_t persist,
   } else {
     op->result = bench_window(op, uptime_ms) ? SAVE_PENDING : SAVE_DENIED;
   }
-}
-
-bool maintenance_begin(volatile Operation *op, uint32_t uptime_ms, bool idle)
-{
-  if (op->result != SAVE_PENDING) {
-    return false;
-  }
-  if ((op->mode != STATE_NORMAL && op->mode != STATE_PASSTHROUGH) ||
-      !idle || !bench_window(op, uptime_ms) || !configuration_valid(op->requested)) {
-    op->result = SAVE_DENIED;
-    return false;
-  }
-  op->mode = STATE_MAINTENANCE;
-  return true;
-}
-
-void maintenance_finish(volatile Operation *op, ConfigResult result)
-{
-  if (op->mode != STATE_MAINTENANCE) {
-    return;
-  }
-  op->result = (uint8_t)result;
-  if (result == CONFIG_OK) {
-    op->features = op->requested;
-  }
-  op->mode = (result == CONFIG_LOCK_ERROR || result == CONFIG_LAYOUT_ERROR ||
-              result == CONFIG_CORRUPT) ? STATE_FAULT : selected_mode(op->features);
 }

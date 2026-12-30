@@ -69,14 +69,17 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 MEMORY
 {
 RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 64K - 16
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 256K - 2K
-CONFIG (r)      : ORIGIN = 0x0803F800, LENGTH = 2K
+FLASH (rx)      : ORIGIN = 0x08000000, LENGTH = 256K - 4K
+CONFIG (r)      : ORIGIN = 0x0803F000, LENGTH = 4K
 }
 
 _config_start = ORIGIN(CONFIG);
+_config_end = ORIGIN(CONFIG) + LENGTH(CONFIG);
 /* Signing appends an 8-byte version tag and a 128-byte signature. */
 _image_end = LOADADDR(.data) + SIZEOF(.data) + 136;
-ASSERT(_image_end <= _config_start, "Signed firmware overlaps the settings page")
+ASSERT(_image_end <= _config_start, "Signed firmware overlaps the settings pages")
+ASSERT(ADDR(.isr_vector) != ORIGIN(FLASH) || LOADADDR(.data) + SIZEOF(.data) <= _app_start,
+       "Bootstub overlaps the application")
 
 /* Define output sections */
 SECTIONS

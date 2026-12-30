@@ -11,8 +11,10 @@
 | Peak CAN traffic | Maximum loop time, interrupt latency, refresh gap, mailbox delay, error and overflow counts | Pending |
 | Controller faults | Silent bus, bus-off, stalled mailbox, stopped RX processing, recovery and any reset loops | Pending |
 | Configuration | Program and readback timing, watchdog margin, FIFO overrun and rejection once ordinary traffic begins | Pending |
-| Offline erase characterization | Duration on disposable test storage with a recoverable backup. No application erase path exists in Phase 1. | Pending |
-| Interrupted saves | Power and watchdog interruptions at different write stages. Compare prior settings, loaded result and effective mode after reboot. | Pending |
+| Page erase and watchdog | Measure each 2 KiB erase, longest complete checkpoint gap, pending interrupts, flash stall and time to the next reload during full rollover. Repeat at temperature and voltage limits. | Pending |
+| Migration and rollover | Use a disposable fixture with a recoverable backup. Capture both raw pages after migration, simultaneous full pages, sequence wrap and mirror repair. Confirm the newest verified copy survives. | Pending |
+| Bootstub compatibility | Verify old and new loader/application combinations that support the same settings format. Verify an application-only update preserves both pages. Record the exact loader revision and container size. | Pending |
+| Interrupted saves | Power and watchdog interruptions during each erase, program and commit stage, including the gap between copies. Compare prior settings, loaded result and effective mode after reboot. | Pending |
 | Factory communication | Compare captured radar and pre-collision traffic with input, byte order, cadence and delivery under load. Check external controller coexistence, missing inputs and mode changes. | Pending |
 
 Keep the 100 ms setting provisional until measured worst-case delays and recovery behavior are understood. Record discrepancies and unresolved failures before considering any other use.

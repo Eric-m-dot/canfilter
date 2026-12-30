@@ -111,9 +111,9 @@ int main(void) {
     soft_flasher_start();
   }
 
-  // validate length
-  int len = (int)_app_start[0];
-  if ((len < 8) || (len > (0x1000000 - 0x4000 - 4 - RSANUMBYTES))) goto fail;
+  // Check the entire signed container before reading its payload or trailer.
+  uint32_t len = (uint32_t)_app_start[0];
+  if (!flash_image_fits(LL_GetFlashSize(), len, RSANUMBYTES)) goto fail;
 
   // compute SHA hash
   uint8_t digest[SHA_DIGEST_SIZE];

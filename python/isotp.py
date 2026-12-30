@@ -77,7 +77,7 @@ def isotp_recv_subaddr(panda, addr, bus, sendaddr, subaddr):
 
 # **** import below this line ****
 
-def isotp_send(panda, x, addr, bus=0, recvaddr=None, subaddr=None, rate=None):
+def isotp_send(panda, x, addr, bus=0, recvaddr=None, subaddr=None, rate=None, deadline=None):
   if recvaddr is None:
     recvaddr = addr + 8
 
@@ -107,11 +107,11 @@ def isotp_send(panda, x, addr, bus=0, recvaddr=None, subaddr=None, rate=None):
 
     # actually send
     panda_send(panda, addr, ss, bus)
-    rr = recv(panda, 1, recvaddr, bus)[0]
+    rr = recv(panda, 1, recvaddr, bus, deadline)[0]
     if rr.find(b"\x30\x01") != -1:
       for s in sends[:-1]:
         panda_send(panda, addr, s, 0)
-        rr = recv(panda, 1, recvaddr, bus)[0]
+        rr = recv(panda, 1, recvaddr, bus, deadline)[0]
       panda_send(panda, addr, sends[-1], 0)
     else:
       if rate is None:

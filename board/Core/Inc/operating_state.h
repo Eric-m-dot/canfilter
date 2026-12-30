@@ -20,6 +20,8 @@ typedef struct {
   ConfigResult loaded;
   uint16_t features;
   uint16_t requested;
+  uint32_t request_ms;
+  uint8_t steps;
   uint8_t result;
   uint8_t sequence;
   bool traffic_seen;
@@ -29,7 +31,7 @@ void operation_start(volatile Operation *op, uint16_t initial, ConfigResult load
                      uint8_t crashes);
 void operation_request(volatile Operation *op, uint16_t value, uint8_t persist,
                        uint32_t uptime_ms);
-bool maintenance_begin(volatile Operation *op, uint32_t uptime_ms, bool idle);
-void maintenance_finish(volatile Operation *op, ConfigResult result);
+OperatingState selected_mode(uint16_t value);
+bool bench_window(const volatile Operation *op, uint32_t uptime_ms);
 
 #endif
