@@ -1,3 +1,31 @@
 board/build
 .DS_Store
 __pycache__
+
+# Keep real vehicle data outside the checkout. Guard against accidental copies.
+captures/
+private-captures/
+routes/
+real-data/
+rlog
+qlog
+*.zst
+*.bz2
+*.hevc
+qcamera*.ts
+*--qcamera.ts
+*.log
+*.blf
+*.asc
+*.mf4
+*.trc
+*.pcap
+*.pcapng
+*.candump
+*.csv
+
+# Only these hand-written, synthetic replay examples belong in Git.
+!/tests/fixtures/normal.candump
+!/tests/fixtures/normal.expected.candump
+!/tests/fixtures/passthrough.csv
+!/tests/fixtures/passthrough.expected.candump

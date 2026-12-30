@@ -43,9 +43,16 @@ st-flash write CanFilter.bin.signed 0x8004000
 ```
 
 ## Upgrading
-The bootloader supports upgradeing over CAN bus. You can upgrade the FW with your C2/C3. You will have to stop pandad.py and boardd first.
-Turn on the car into accessory mode, so that the intercepter is powered on with rader. use enter_canloader.py script to load new FW.
-The board supports auto FW upgrading. If commaai accepts this, this function can be added to stock OP, to re-flash the FW on-demand.
+
+The [original upgrade notes](https://github.com/Smartype/canfilter#upgrading) describe a manually initiated firmware transfer and propose future host integration. The [CAN loader utility](scripts/enter_canloader.py) targets the filter's STM32. Updating sunnypilot is a separate operation. Review the [loader and settings compatibility limits](docs/phase2.md#update-boundaries) before any isolated bench work.
+
+### If detection changes after a sunnypilot update
+
+In sunnypilot 2026.003.000 the [Toyota interface](https://github.com/sunnypilot/sunnypilot/blob/8d2472d0a59297ace880facc6fd11d2d1eba6c78/opendbc_repo/opendbc/car/toyota/interface.py#L134-L182) checks for the mirror frame `0x2AA` on bus 0 during identification on supported no-DSU platforms. This firmware only sends that mirror in normal mode with mirroring enabled, valid radar ACC input and sufficient transmit capacity. A missing frame alone cannot establish that the filter lost its settings.
+
+sunnypilot [clears the Alpha Longitudinal preference](https://github.com/sunnypilot/sunnypilot/blob/8d2472d0a59297ace880facc6fd11d2d1eba6c78/openpilot/selfdrive/selfdrived/selfdrived.py#L125-L127) when the feature is unavailable. This can also happen during a drive without a filter. The [software updater](https://github.com/sunnypilot/sunnypilot/blob/8d2472d0a59297ace880facc6fd11d2d1eba6c78/openpilot/system/updated/updated.py#L373-L386) can replace local edits to its checkout and dependencies. Avoid relying on local patches or automatic re-enablement. The [comma 4 interface](https://github.com/sunnypilot/sunnypilot/blob/8d2472d0a59297ace880facc6fd11d2d1eba6c78/openpilot/selfdrive/ui/mici/layouts/settings/developer.py#L20-L26) warns that Alpha Longitudinal may disable automatic emergency braking.
+
+Compare startup logs, identified vehicle, software revision, filter detection and longitudinal availability before considering firmware changes. Check the filter's [boot and configuration diagnostics](docs/development.md#diagnostics) separately on an isolated bench. Keep real logs and derived captures outside Git. Only the synthetic examples in [the replay guide](docs/phase3.md) are intended for version control.
 
 ## Feature switches
 
