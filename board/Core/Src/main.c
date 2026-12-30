@@ -18,6 +18,9 @@
   */
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
+#ifdef GATEWAY_HOST_TEST
+#include "gateway_mock.h"
+#else
 #include "main.h"
 
 #include "config.h"
@@ -27,18 +30,25 @@
 #include "early_init.h"
 
 #include "stm32f1xx_it.c.h"
-#include "build/gitversion.h"
+#include "gitversion.h"
+#endif
+#include "control.h"
+#include "watchdog.h"
+#include "operating_state.h"
 
 #define F_ACC_SPEED_LOCKOUT   (1 << 2)
 #define F_LOW_SPEED_LEAD      (1 << 3)
-#define F_FORCE_PASSTHRU      (1 << 4)
 #define F_MIRROR_ACC_MSG      (1 << 5)
 #define F_SET_DISTANCE_REQ    (1 << 6)
 
-uint16_t features = (F_ACC_SPEED_LOCKOUT|F_MIRROR_ACC_MSG|F_SET_DISTANCE_REQ);
+#define DEFAULT_FEATURES (F_ACC_SPEED_LOCKOUT | F_MIRROR_ACC_MSG | F_SET_DISTANCE_REQ)
+static volatile Operation operation;
+static Watchdog watchdog;
+static volatile uint32_t timer_heartbeat, rx_done[2], tx_done[2];
+static uint8_t boot_flags, boot_count;
 
 // 10 msg
-#define MAX_ACC_CONTROL_TIMEOUT 300
+#define MAX_ACC_CONTROL_TIMEOUT CONTROL_ACC_TIMEOUT_MS
 // 10 msg
 #define MAX_AEB_CONTROL_TIMEOUT 500
 
@@ -49,24 +59,24 @@ uint16_t features = (F_ACC_SPEED_LOCKOUT|F_MIRROR_ACC_MSG|F_SET_DISTANCE_REQ);
 #define CRASH_STATE_PENDING     1
 #define CRASH_STATE_PASSTHRU    2
 
-#define CRASH_THRS_PASSTHRU     10
-
 #define CAN_FILTER_SIZE         8
 
 // input
 #define CAN_FILTER_INPUT_MAGIC      0x2A0U  // 672
 #define CAN_FILTER_ISOTP_RX         0x2A1U  // 673
 #define CAN_FILTER_ACC_CONTROL      0x2A2U  // 674
-#define CAN_FILTER_PRE_COLLISION_2  0x2A3U  // 684
+#define CAN_FILTER_PRE_COLLISION_2  0x2A3U  // 675
 
 // output
 #define CAN_FILTER_STATE            0x2A8U  // 680
 #define CAN_FILTER_ISOTP_TX         0x2A9U  // 681
 #define CAN_FILTER_ACC_CONTROL_COPY 0x2AAU  // 682
 
+#ifndef GATEWAY_HOST_TEST
 void __initialize_hardware_early(void) {
   early_initialization();
 }
+#endif
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -104,15 +114,9 @@ TIM_HandleTypeDef htim6;
 
 IWDG_HandleTypeDef hiwdg;
 
-uint8_t low_speed_lockout = 3;
-uint16_t vehicle_speed = 0;
-float cruise_active = 0.0f;
-
 uint32_t acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
 uint32_t pre_collision_timeout = MAX_AEB_CONTROL_TIMEOUT;
 uint32_t pre_collision_2_timeout = MAX_AEB_CONTROL_TIMEOUT;
-uint8_t pre_collision_2_data[8];
-bool pre_collision_2_present = false;
 
 uint32_t aeb_timeout = MAX_AEB_TIMEOUT;
 
@@ -135,14 +139,6 @@ int isotp_tx_index = 0;
 uint8_t isotp_tx_bs = 0;
 uint8_t isotp_tx_st = 0;
 uint32_t isotp_tx_tick = 0;
-
-// car model
-bool is_hybrid = false;
-uint8_t stock_acc_type = 0;
-uint32_t speed_lockout_tick = 0;
-
-// features config
-uint32_t config_page_address = 0x803F800;
 
 extern uint32_t reserved_sram[4];
 extern int _app_start[];
@@ -174,20 +170,6 @@ void reset_crash_state()
 {
   reserved_sram[1] = 0xDEADBE00;
   crash_state = CRASH_STATE_RESET;
-}
-
-void update_crash_state()
-{
-  uint8_t crashes = (reserved_sram[1] & 0xFF);
-  // silent
-  if (crashes >= CRASH_THRS_PASSTHRU)
-  {
-    crash_state = CRASH_STATE_PASSTHRU;
-  }
-  else
-  {
-    crash_state = CRASH_STATE_PENDING;
-  }
 }
 
 // ******************************** UART buffers ********************************
@@ -274,7 +256,9 @@ void hexdump(const void *a, int l) {
 }
 
 typedef struct {
-  uint16_t Id;
+  uint32_t Id;
+  bool extended;
+  bool remote;
   uint8_t Size;
   uint8_t Data[8];
 } CANMessage;
@@ -294,9 +278,6 @@ can_buffer(tx1_q, 0x100)
 can_buffer(tx2_q, 0x100)
 
 can_ring *can_queues[] = {&can_tx1_q, &can_tx2_q};
-
-// cache for about 0.5 second
-can_buffer(acc_control_q, 0x10)
 
 // ********************* interrupt safe queue *********************
 bool can_pop(can_ring *q, CANMessage *elem) {
@@ -363,28 +344,30 @@ void can_clear(can_ring *q) {
   EXIT_CRITICAL();
 }
 
-CAN_TypeDef *cans[] = {CAN1, CAN2};
 CAN_HandleTypeDef *can_handles[] = {&hcan1, &hcan2};
 
-#define CANIF_FROM_CAN_NUM(num) (cans[num])
 #define CANHANDLE_FROM_CAN_NUM(num) (can_handles[num])
 #define CAN_NUM_FROM_CANHANDLE(h) ((h) == &hcan1)? 0 : 1
 
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
+#ifndef GATEWAY_HOST_TEST
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_CAN1_Init(void);
 static void MX_CAN2_Init(void);
 static void MX_TIM6_Init(void);
+#ifndef DEBUG
 static void MX_IWDG_Init(void);
+#endif
+#endif
 /* USER CODE BEGIN PFP */
 
 /* USER CODE END PFP */
 
 // Toyota Checksum algorithm
-inline uint8_t toyota_checksum(int addr, uint8_t *dat, int len){
+static inline uint8_t toyota_checksum(int addr, uint8_t *dat, int len){
   int cksum = 0;
   for(int ii = 0; ii < (len - 1); ii++){
     cksum = (cksum + dat[ii]);
@@ -392,7 +375,7 @@ inline uint8_t toyota_checksum(int addr, uint8_t *dat, int len){
   cksum += len;
   cksum += ((addr >> 8U) & 0xFF); // idh
   cksum += ((addr) & 0xFF); // idl
-  return cksum & 0xFF;
+  return (uint8_t)(cksum & 0xFF);
 }
 
 /* Private user code ---------------------------------------------------------*/
@@ -402,10 +385,7 @@ void process_can(uint8_t can_number, bool tx_complete)
   uint32_t TxMailbox;
   CANMessage to_send;
   CAN_TxHeaderTypeDef TxHeader;
-  TxHeader.RTR = CAN_RTR_DATA;
-  TxHeader.IDE = CAN_ID_STD;
   TxHeader.TransmitGlobalTime = DISABLE;
-  TxHeader.ExtId = 0x001;
 
   CAN_HandleTypeDef *handle = CANHANDLE_FROM_CAN_NUM(can_number);
 
@@ -413,6 +393,7 @@ void process_can(uint8_t can_number, bool tx_complete)
   if (tx_complete)
   {
     can_txd_cnt ++;
+    tx_done[can_number]++;
   }
 
   while (HAL_CAN_GetTxMailboxesFreeLevel(handle))
@@ -420,7 +401,10 @@ void process_can(uint8_t can_number, bool tx_complete)
     if (!can_pop(can_queues[can_number], &to_send))
       break;
 
-    TxHeader.StdId = to_send.Id;
+    TxHeader.IDE = to_send.extended ? CAN_ID_EXT : CAN_ID_STD;
+    TxHeader.RTR = to_send.remote ? CAN_RTR_REMOTE : CAN_RTR_DATA;
+    TxHeader.StdId = to_send.extended ? 0U : to_send.Id;
+    TxHeader.ExtId = to_send.extended ? to_send.Id : 0U;
     TxHeader.DLC = to_send.Size;
 
     if (HAL_CAN_AddTxMessage(handle, &TxHeader, to_send.Data, &TxMailbox) != HAL_OK)
@@ -440,13 +424,14 @@ void isotp_tx()
   {
     // 2: Consecutive frame (CF)
     // A frame containing subsequent data for a multi-frame packet
-    CANMessage tx;
+    CANMessage tx = {0};
     tx.Size = 8;
     tx.Id = CAN_FILTER_ISOTP_TX;
     tx.Data[0] = 0x20 | (isotp_tx_index & 0xF);
-    memcpy(tx.Data + 1, isotp_tx_ptr, 7);
-    isotp_tx_remain -= 7;
-    isotp_tx_ptr += 7;
+    int chunk = isotp_tx_remain < 7 ? isotp_tx_remain : 7;
+    memcpy(tx.Data + 1, isotp_tx_ptr, chunk);
+    isotp_tx_remain -= chunk;
+    isotp_tx_ptr += chunk;
     isotp_tx_index ++;
     can_send_errs += can_push(can_queues[0], &tx) ? 0U: 1U;
 
@@ -462,7 +447,7 @@ void isotp_tx()
       }
       // 100 to 900 microseconds
       else if (isotp_tx_st >= 0xF1 && isotp_tx_st <= 0xF9) {
-        isotp_tx_tick = HAL_GetTick() + (isotp_tx_st - 0xF0) * 0.1;
+        isotp_tx_tick = HAL_GetTick() + 1U;  // round sub-ms to the next tick
       }
       break;
     }
@@ -474,27 +459,17 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   (void)htim;
   ENTER_CRITICAL();
 
-  if (!(features & F_FORCE_PASSTHRU))
+  timer_heartbeat++;
+  if (HAL_GetTick() >= BENCH_END_MS)
   {
-    // running for 2 minutes
-    if (crash_state == CRASH_STATE_PENDING && HAL_GetTick() > 120 * 1000)
-    {
-      reset_crash_state();
-#ifndef DEBUG
-      if (can_rx_cnt == 0 || can_txd_cnt == 0)
-      {
-        enter_bootloader_mode = ENTER_SOFTLOADER_MAGIC;
-        NVIC_SystemReset();
-      }
-#endif
-    }
+    operation.traffic_seen = true;  // Keep bench window closed across tick wrap.
   }
 
-  // Check which version of the timer triggered this callback and toggle LED
-  // called at 100Hz/20 millis
+  // TIM6 runs at 100 Hz (10 ms).
   if (acc_control_timeout < MAX_ACC_CONTROL_TIMEOUT)
   {
     acc_control_timeout += 10U;
+    if (acc_control_timeout >= MAX_ACC_CONTROL_TIMEOUT) control_expire_commands();
   }
 
   if (pre_collision_timeout < MAX_AEB_CONTROL_TIMEOUT)
@@ -512,19 +487,19 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     aeb_timeout += 10U;
   }
 
-  if (isotp_tx_tick < HAL_GetTick()) {
+  if ((int32_t)(HAL_GetTick() - isotp_tx_tick) >= 0) {
     isotp_tx();
   }
 
-  if (crash_state != CRASH_STATE_PASSTHRU)
+  if (operation.mode == STATE_NORMAL && can_rx_cnt != 0U && operation.result != SAVE_PENDING)
   {
     // 5Hz
-    if (++ status_tick_count >= 20)
+    if (++ status_tick_count >= 20 && can_slots_empty(can_queues[0]) > 1U)
     {
       status_tick_count = 0;
 
       // status
-      CANMessage to_fwd;
+      CANMessage to_fwd = {0};
       to_fwd.Size = CAN_FILTER_SIZE;
       to_fwd.Id = CAN_FILTER_STATE;
 
@@ -565,12 +540,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
       to_fwd.Data[4] = can_overflow_cnt & 0xFF;
 
       // uptime, 18 hours at most
-      uint16_t uptime = HAL_GetTick() / 1000;
+      uint16_t uptime = (uint16_t)(HAL_GetTick() / 1000U);
       to_fwd.Data[5] = (uptime & 0xFF00) >> 8;
       to_fwd.Data[6] = (uptime & 0xFF);
 
       // acc_control_timeout / 10, max 30
-      to_fwd.Data[7] = acc_control_timeout / 10;
+      to_fwd.Data[7] = (uint8_t)(acc_control_timeout / 10U);
 
       // !(aeb_timeout < MAX_AEB_TIMEOUT)
       if (!(aeb_timeout < MAX_AEB_TIMEOUT))
@@ -647,60 +622,84 @@ void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *hcan)
   EXIT_CRITICAL();
 }
 
-void load_features()
+/* Sample atomically after servicing both queues. */
+static WatchdogSample sample_health(void)
 {
-  uint16_t *p = (uint16_t*)(config_page_address + FLASH_PAGE_SIZE - sizeof(uint16_t));
-  // find last init u16
-  while (*p == 0xFFFF && p > (uint16_t*)config_page_address)
-  {
-    p --;
+  WatchdogSample sample = {
+    .now = HAL_GetTick(), .heartbeat = timer_heartbeat, .can_ready = true,
+    .flash_busy = (FLASH->SR & FLASH_SR_BSY) != 0U
+  };
+  for (unsigned bus = 0; bus < 2; ++bus) {
+    CAN_HandleTypeDef *can = can_handles[bus];
+    can_ring *queue = can_queues[bus];
+    if (HAL_CAN_GetState(can) != HAL_CAN_STATE_LISTENING ||
+        (can->Instance->ESR & CAN_ESR_BOFF) != 0U) {
+      sample.can_ready = false;
+    }
+    sample.io[bus].completed = rx_done[bus];
+    sample.io[bus].pending = HAL_CAN_GetRxFifoFillLevel(can, CAN_RX_FIFO0) ||
+                             HAL_CAN_GetRxFifoFillLevel(can, CAN_RX_FIFO1);
+    sample.io[bus + 2U].completed = tx_done[bus];
+    sample.io[bus + 2U].pending = queue->w_ptr != queue->r_ptr ||
+                                HAL_CAN_GetTxMailboxesFreeLevel(can) != 3U;
   }
-
-  if (*p == 0xFFFF)
-  {
-    features = (F_ACC_SPEED_LOCKOUT|F_MIRROR_ACC_MSG|F_SET_DISTANCE_REQ);
-  }
-  else
-  {
-    features = *p;
-  }
+  return sample;
 }
 
-void save_features()
+static bool gateway_idle(const WatchdogSample *sample)
 {
-  uint16_t *p = (uint16_t*)config_page_address;
-  // find first un-init u16
-  while (*p != 0xFFFF && p < (uint16_t*)(config_page_address + FLASH_PAGE_SIZE))
-  {
-    p ++;
-  }
+  return sample->can_ready && !sample->flash_busy &&
+         !sample->io[0].pending && !sample->io[1].pending &&
+         !sample->io[2].pending && !sample->io[3].pending && !isotp_tx_remain &&
+         !isotp_rx_remain && can_err_cnt == 0 && can_rx_errs == 0;
+}
 
-  HAL_FLASH_Unlock();
-  if (*p != 0xFFFF)
-  {
-    // erase
-    FLASH_EraseInitTypeDef erase;
-    erase.TypeErase = FLASH_TYPEERASE_PAGES;
-    erase.PageAddress = config_page_address;
-    erase.NbPages = 1;
-    uint32_t PageError;
-    if (HAL_FLASHEx_Erase(&erase, &PageError) != HAL_OK)
-    {
-        Error_Handler();
+bool configuration_write_permitted(void)
+{
+  ENTER_CRITICAL();
+  WatchdogSample sample = sample_health();
+  bool allowed = operation.mode == STATE_MAINTENANCE && !operation.traffic_seen &&
+                 sample.now < BENCH_END_MS && gateway_idle(&sample) &&
+                 sample.now - watchdog.last_feed < WD_PROGRESS_MS;
+  EXIT_CRITICAL();
+  return allowed;
+}
+
+static void service_gateway(void)
+{
+  ENTER_CRITICAL();
+  WatchdogSample sample = sample_health();
+  bool healthy = watchdog_service_due(&watchdog, &sample);
+  if (healthy) {
+#ifndef DEBUG
+    if (HAL_IWDG_Refresh(&hiwdg) != HAL_OK) Error_Handler();
+#endif
+    if (crash_state == CRASH_STATE_PENDING && sample.now >= 120000U) {
+      reset_crash_state();
     }
-    while (FLASH->SR & FLASH_SR_BSY);
-    p = (uint16_t*)config_page_address;
   }
+  /* Service a pending save immediately after a healthy checkpoint.
+     Reject a busy bus instead of scheduling an unexpected write later. */
+  bool save = (healthy || watchdog.blocked) &&
+              maintenance_begin(&operation, sample.now, healthy && gateway_idle(&sample));
+  EXIT_CRITICAL();
 
-  HAL_FLASH_Program(FLASH_TYPEPROGRAM_HALFWORD, (uint32_t)p, features);
-  HAL_FLASH_Lock();
+  if (save) {
+    ConfigResult result = configuration_save(operation.requested);
+    ENTER_CRITICAL();
+    maintenance_finish(&operation, result);
+    control_reset();
+    acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+    EXIT_CRITICAL();
+  }
 }
 
 void isotp_tx_start()
 {
   isotp_tx_ptr = isotp_tx_buf;
   isotp_tx_index = 1;
-  if (isotp_tx_remain <= 0 || isotp_tx_remain > sizeof(isotp_tx_buf) - 0x10)
+  isotp_tx_bs = 0;
+  if (isotp_tx_remain <= 0 || isotp_tx_remain > (int)sizeof(isotp_tx_buf) - 0x10)
     return;
 
   if (isotp_tx_remain <= 7)
@@ -709,12 +708,13 @@ void isotp_tx_start()
     // The single frame transferred contains the complete payload of up to 7 bytes
     // (normal addressing) or 6 bytes (extended addressing)
 
-    CANMessage tx;
+    CANMessage tx = {0};
     tx.Size = 8;
     tx.Id = CAN_FILTER_ISOTP_TX;
-    tx.Data[0] = 0x00 | isotp_tx_remain;
+    tx.Data[0] = (uint8_t)isotp_tx_remain;
     memcpy(tx.Data + 1, isotp_tx_ptr, isotp_tx_remain);
     can_send_errs += can_push(can_queues[0], &tx) ? 0U: 1U;
+    isotp_tx_remain = 0;
   }
   else
   {
@@ -723,11 +723,11 @@ void isotp_tx_start()
     // than 6/7 bytes of data segmented must be communicated. The first frame
     // contains the length of the full packet, along with the initial data.
 
-    CANMessage tx;
+    CANMessage tx = {0};
     tx.Size = 8;
     tx.Id = CAN_FILTER_ISOTP_TX;
     // type | high 4bits of length
-    tx.Data[0] = 0x10 | (isotp_tx_remain >> 8);
+    tx.Data[0] = (uint8_t)(0x10 | (isotp_tx_remain >> 8));
     // low 8 bits of length
     tx.Data[1] = isotp_tx_remain & 0xFF;
     memcpy(tx.Data + 2, isotp_tx_ptr, 6);
@@ -739,22 +739,23 @@ void isotp_tx_start()
 
 int isotp_on_message(uint8_t* rx_buf, int len, uint8_t* tx_buf, int tx_size)
 {
+  if (len < 1) return 0;
   uint8_t type = rx_buf[0];
   switch (type)
   {
     // log
     case 0x00:
       {
-        int len = 0;
+        int log_size = 0;
         ring_buffer* q = &ring_buffer_debug;
         ENTER_CRITICAL();
-        while (q->w_ptr_tx != q->r_ptr_tx && len < tx_size)
+        while (q->w_ptr_tx != q->r_ptr_tx && log_size < tx_size)
         {
-          tx_buf[len++] = q->elems_tx[q->r_ptr_tx];
+          tx_buf[log_size++] = q->elems_tx[q->r_ptr_tx];
           q->r_ptr_tx = (q->r_ptr_tx + 1U) % q->tx_fifo_size;
         }
         EXIT_CRITICAL();
-        return len;
+        return log_size;
       }
       break;
 
@@ -774,7 +775,8 @@ int isotp_on_message(uint8_t* rx_buf, int len, uint8_t* tx_buf, int tx_size)
         uint8_t* p = tx_buf;
         // version, crash_state, features
         *p = (uint8_t)0x01; p += sizeof(uint8_t);
-        (void)memcpy(p, &crash_state, sizeof(crash_state)); p += sizeof(crash_state);
+        *p++ = operation.mode == STATE_NORMAL ? crash_state : CRASH_STATE_PASSTHRU;
+        uint16_t features = operation.features;
         (void)memcpy(p, &features, sizeof(features)); p += sizeof(features);
 
         // gitversion
@@ -802,12 +804,29 @@ int isotp_on_message(uint8_t* rx_buf, int len, uint8_t* tx_buf, int tx_size)
         *p = (uint8_t)state; p += sizeof(uint8_t);
         state = HAL_CAN_GetState(&hcan2);
         *p = (uint8_t)state; p += sizeof(uint8_t);
-        // pad
-        p += 2;
+        *p++ = 0;
+        *p++ = 0;
 
-        return p - tx_buf;
+        return (int)(p - tx_buf);
       }
       break;
+
+    // Independent health response. Preserve the legacy 0x02 length.
+    case 0x03:
+      if (tx_size < 12) return 0;
+      tx_buf[0] = 1;
+      tx_buf[1] = boot_flags;
+      tx_buf[2] = boot_count;
+      tx_buf[3] = (uint8_t)operation.mode;
+      tx_buf[4] = (uint8_t)operation.loaded;
+      tx_buf[5] = operation.result;
+      tx_buf[6] = operation.sequence;
+      tx_buf[7] = watchdog.blocked;
+      tx_buf[8] = (uint8_t)operation.features;
+      tx_buf[9] = (uint8_t)(operation.features >> 8);
+      tx_buf[10] = (uint8_t)operation.requested;
+      tx_buf[11] = (uint8_t)(operation.requested >> 8);
+      return 12;
 
     default:
       tx_buf[0] = 0xFF;
@@ -818,10 +837,9 @@ int isotp_on_message(uint8_t* rx_buf, int len, uint8_t* tx_buf, int tx_size)
 void can_rx(uint8_t can_number, uint32_t fifo)
 {
   CAN_HandleTypeDef* handle = CANHANDLE_FROM_CAN_NUM(can_number);
-  CAN_RxHeaderTypeDef   RxHeader;
+  CAN_RxHeaderTypeDef   RxHeader = {0};
   uint8_t               RxData[8];
   uint8_t fwd_can = (can_number == 0) ? 1 : 0;
-  CANMessage to_fwd;
   uint32_t free_level;
 
   while (true)
@@ -839,6 +857,7 @@ void can_rx(uint8_t can_number, uint32_t fifo)
       }
 
       can_rx_cnt ++;
+      rx_done[can_number]++;
     }
     EXIT_CRITICAL();
 
@@ -848,9 +867,19 @@ void can_rx(uint8_t can_number, uint32_t fifo)
       break;
     }
 
-    // internal magic msg
-    if (RxHeader.StdId == CAN_FILTER_INPUT_MAGIC && RxHeader.DLC == CAN_FILTER_SIZE && can_number == 0)
+    CANMessage to_fwd = {0};
+    if (RxHeader.DLC > sizeof(RxData)) {
+      operation.traffic_seen = true;
+      ++can_rx_errs;
+      continue;
+    }
+    const bool standard_data = RxHeader.IDE == CAN_ID_STD && RxHeader.RTR == CAN_RTR_DATA;
+    const bool diagnostic = standard_data && can_number == 0 &&
+        RxHeader.StdId == CAN_FILTER_ISOTP_RX && RxHeader.DLC == 8U;
+    if (standard_data && can_number == 0 && RxHeader.StdId == CAN_FILTER_INPUT_MAGIC &&
+        RxHeader.DLC == CAN_FILTER_SIZE)
     {
+      if (operation.mode == STATE_MAINTENANCE) continue;
       // magic
       if (memcmp(RxData, "\xce\xfa\xad\xde", 4) == 0)
       {
@@ -877,92 +906,66 @@ void can_rx(uint8_t can_number, uint32_t fifo)
         // feature
         else if (RxData[4] == 0x1F)
         {
-          features = RxData[6] << 8 | RxData[7];
-          if (RxData[5] & 0x1)
-          {
-            save_features();
+          const uint16_t prior = operation.features;
+          operation_request(&operation, (uint16_t)((RxData[6] << 8) | RxData[7]),
+                            RxData[5], HAL_GetTick());
+          if (operation.features != prior) {
+            control_reset();
+            acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
           }
         }
       }
       continue;
     }
 
-    // skip on failsafe
-    if (crash_state != CRASH_STATE_PASSTHRU)
+    if (!diagnostic) operation.traffic_seen = true;
+    // Explicit diagnostics remain available in fault or passthrough.
+    if (standard_data && (operation.mode == STATE_NORMAL || diagnostic))
     {
+      const uint16_t features = operation.features;
       if (can_number == 0)
       {
-        // (OVERWRITE) ACC control msg on can 0, EON is sending
+        const uint32_t now = HAL_GetTick();
         if (RxHeader.StdId == CAN_FILTER_ACC_CONTROL && RxHeader.DLC == 8)
         {
-          memcpy(to_fwd.Data, RxData, 8);
-          // evict the oldest if failed to push
-          if (!can_push(&can_acc_control_q, &to_fwd))
+          if (aeb_timeout >= MAX_AEB_TIMEOUT)
           {
-            CANMessage dummy;
-            can_pop(&can_acc_control_q, &dummy);
-            can_push(&can_acc_control_q, &to_fwd);
+            const control_queue_result result = control_queue_acc(RxData, now);
+            if (result != CONTROL_REJECTED)
+            {
+              acc_control_timeout = 0;
+              if (result == CONTROL_EVICTED_OLDEST)
+                ++can_overflow_cnt;
+            }
           }
-
-          acc_control_timeout = 0;
-
-          // to be translated, no forward
-          RxHeader.DLC = 0;
+          continue;
         }
-        // (OVERWRITE) ACC control msg on can 0, EON is sending
         else if (RxHeader.StdId == 0x343 && RxHeader.DLC == 8)
         {
-          acc_control_timeout = 0;
-
-          // no forward
-          RxHeader.DLC = 0;
+          // A direct command is already on the vehicle bus.
+          if (aeb_timeout >= MAX_AEB_TIMEOUT && RxData[7] == toyota_checksum(0x343, RxData, 8))
+          {
+            control_observe_direct(now);
+            acc_control_timeout = 0;
+          }
+          continue;
         }
-        // (OVERWRITE) PRE COLLISION 2
-        else if (RxHeader.StdId == CAN_FILTER_PRE_COLLISION_2 && RxHeader.DLC == 8)
-        {
-          memcpy(pre_collision_2_data, RxData, 7);
-          pre_collision_2_present = true;
-          pre_collision_2_timeout = 0;
-
-          // no forward
-          RxHeader.DLC = 0;
-        }
-        // (OVERWRITE) PRE COLLISION 2
-        else if (RxHeader.StdId == 0x344 && RxHeader.DLC == 8)
+        // Keep telemetry for these inputs, but never substitute them for factory PCS.
+        else if ((RxHeader.StdId == CAN_FILTER_PRE_COLLISION_2 || RxHeader.StdId == 0x344) &&
+                 RxHeader.DLC == 8)
         {
           pre_collision_2_timeout = 0;
-
-          // no forward
-          RxHeader.DLC = 0;
+          continue;
         }
-        // (OVERWRITE) PRE COLLISION
         else if (RxHeader.StdId == 0x283 && RxHeader.DLC == 7)
         {
           pre_collision_timeout = 0;
-
-          // no forward
-          RxHeader.DLC = 0;
+          continue;
         }
-        // PCM_CRUISE_2: LOW_SPEED_LOCKOUT 3
-        else if (RxHeader.StdId == 0x1D3 && RxHeader.DLC == 8)
+        else if (RxHeader.StdId == 0x1D3 || RxHeader.StdId == 0xB4 ||
+                 RxHeader.StdId == 0x1D2 || RxHeader.StdId == 0x245)
         {
-          low_speed_lockout = (RxData[1] >> 5) & 0x3;
-        }
-        // SPEED
-        else if (RxHeader.StdId == 0xB4 && RxHeader.DLC == 8)
-        {
-          uint16_t speed = (RxData[5] << 8) | RxData[6];
-          vehicle_speed = (float)speed * 0.01;
-        }
-        // PCM CRUISE
-        else if (RxHeader.StdId == 0x1D2 && RxHeader.DLC == 8)
-        {
-          cruise_active = ((RxData[0] & 0x20) != 0) ? true : false;
-        }
-        // GAS_PEDAL_HYBRID
-        else if ((!is_hybrid) && (RxHeader.StdId == 0x245 && RxHeader.DLC == 8))
-        {
-          is_hybrid = true;
+          control_observe_vehicle(RxHeader.StdId, RxData, RxHeader.DLC, now);
         }
         // ISOTP_RX
         else if (RxHeader.StdId == CAN_FILTER_ISOTP_RX && RxHeader.DLC == 8)
@@ -1016,8 +1019,9 @@ void can_rx(uint8_t can_number, uint32_t fifo)
               if (isotp_rx_remain <= 0)
               {
                 // call on message
-                int len = isotp_rx_ptr - isotp_rx_buf + isotp_rx_remain;
+                int len = (int)(isotp_rx_ptr - isotp_rx_buf) + isotp_rx_remain;
                 isotp_tx_remain = isotp_on_message(isotp_rx_buf, len, isotp_tx_buf, sizeof(isotp_tx_buf) - 0x10);
+                isotp_rx_remain = 0;
                 isotp_tx_start();
               }
             }
@@ -1029,23 +1033,20 @@ void can_rx(uint8_t can_number, uint32_t fifo)
           else if (type == (0x1 << 4))
           {
             int len = (RxData[0] & 0xF) << 8 | RxData[1];
+            isotp_rx_remain = 0;
+            if (len < 8 || len > 256) continue;
             isotp_rx_ptr = isotp_rx_buf;
             memcpy(isotp_rx_ptr, RxData + 2, 6);
             // bounds check
-            if (len < sizeof(isotp_rx_buf) - 0x10)
-            {
-              isotp_rx_ptr += 6;
-              isotp_rx_remain = len - 6;
-            }
+            isotp_rx_ptr += 6;
+            isotp_rx_remain = len - 6;
 
-            CANMessage tx;
+            CANMessage tx = {0};
             tx.Size = 8;
             tx.Id = CAN_FILTER_ISOTP_TX;
             // 3: Flow control frame (FC)
-            RxData[0] = (0x3 << 4);
-            RxData[1] = 0; // BS
-            RxData[2] = 0; // ST
-            memset(RxData + 3, 0xAA, 5);
+            tx.Data[0] = (0x3 << 4);
+            memset(tx.Data + 3, 0xAA, 5);
             can_send_errs += can_push(can_queues[0], &tx) ? 0U: 1U;
           }
           // 0: Single frame (SF)
@@ -1054,240 +1055,78 @@ void can_rx(uint8_t can_number, uint32_t fifo)
           else if (type == (0x0 << 4))
           {
             int len = RxData[0] & 0xF;
+            isotp_rx_remain = 0;
+            if (len < 1 || len > 7) continue;
             // call on message
             isotp_tx_remain = isotp_on_message(RxData + 1, len, isotp_tx_buf, sizeof(isotp_tx_buf) - 0x10);
             isotp_tx_start();
           }
 
           // no forward
-          RxHeader.DLC = 0;
+          continue;
         }
       }
       else
       // can 1
       {
-        // PRE COLLISION 2, 20Hz
-        if (RxHeader.StdId == 0x344 && RxHeader.DLC == 8)
+        const uint32_t now = HAL_GetTick();
+        if (RxHeader.StdId == 0x344 || RxHeader.StdId == 0x283)
         {
-          //0,0x344,0x0000010000000050,8
-          if (RxData[7] != 0x50)
+          // Always forward the radar's original pre-collision frames.
+          if (!control_pre_collision_idle(RxHeader.StdId, RxData, RxHeader.DLC, now))
           {
             aeb_timeout = 0;
-          }
-
-          // safe to overwrite?
-          if (!(aeb_timeout < MAX_AEB_TIMEOUT) && pre_collision_2_timeout < MAX_AEB_CONTROL_TIMEOUT)
-          {
-            // drop msg is fixed 0x344,0x0000010000000050,8, do not have to copy to can 0
-
-            // miss msg? wait for timeout
-            if (!pre_collision_2_present)
-            {
-              continue; // drop
-            }
-
-            // overwrite (with content from EON)
-            memcpy(RxData, pre_collision_2_data, 7);
-            RxData[7] = toyota_checksum(0x344, RxData, 8);
-            pre_collision_2_present = false;
+            acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
           }
         }
-        // PRE_COLLISION, 33.33Hz, PRECOLLISION_ACTIVE: RxData[5] & 0x2, warning on dash
-        else if (RxHeader.StdId == 0x283 && RxHeader.DLC == 7)
+        else if (RxHeader.StdId == 0x343)
         {
-          //0,0x283,0x0000000000008c,7
-          if (RxData[6] != 0x8C)
+          // Never turn a damaged radar frame into a valid rewritten request.
+          if (RxHeader.DLC != 8 || RxData[7] != toyota_checksum(0x343, RxData, 8))
           {
-            aeb_timeout = 0;
+            control_expire_commands();
+            acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
           }
-
-          // overwrite (drop stock, allow EON)
-          if (!(aeb_timeout < MAX_AEB_TIMEOUT) && pre_collision_timeout < MAX_AEB_CONTROL_TIMEOUT)
-          {
-            // drop msg is fixed 0x344,0x0000010000000050,8, do not have to copy to can 0
-            continue;
-          }
-        }
-        // ACC CONTROL, 33.33Hz
-        else if (RxHeader.StdId == 0x343 && RxHeader.DLC == 8)
-        {
-          if (features & F_MIRROR_ACC_MSG)
-          {
-            // copy to CAN 0 with a different id
-            to_fwd.Size = 8;
-            to_fwd.Id = CAN_FILTER_ACC_CONTROL_COPY;
-            memcpy(to_fwd.Data, RxData, 7);
-            to_fwd.Data[7] = toyota_checksum(CAN_FILTER_ACC_CONTROL_COPY, to_fwd.Data, 8);
-            can_send_errs += can_push(can_queues[fwd_can], &to_fwd) ? 0U: 1U;
-          }
-
-          if (!(aeb_timeout < MAX_AEB_TIMEOUT))
-          {
-            if (stock_acc_type == 0)
-            {
-              stock_acc_type = ((RxData[2] >> 6) & 0x03);
-            }
-
-            // EON is sending, ignore this msg
-            if (acc_control_timeout < MAX_ACC_CONTROL_TIMEOUT)
-            {
-              // load ACC control (overwrite) msg
-              if (!can_pop(&can_acc_control_q, &to_fwd))
-              {
-                continue; // drop
-              }
-
-              // enforce error display on dash
-              // ACC_MALFUNCTION
-              if ((RxData[2] & 0x4) != 0)
-              {
-                  to_fwd.Data[2] |= 0x4;
-              }
-
-              // RADAR_DIRTY
-              if ((RxData[2] & 0x8) != 0)
-              {
-                  to_fwd.Data[2] |= 0x8;
-              }
-
-              // ACC_CUT_IN
-              if ((RxData[3] & 0x2) != 0)
-              {
-                  to_fwd.Data[3] |= 0x2;
-              }
-
-              // DISTANCE_REQ
-              if (((features & F_SET_DISTANCE_REQ) != 0) || ((features & F_MIRROR_ACC_MSG) == 0))
-              {
-                if ((RxData[2] & 0x10) != 0)
-                {
-                  to_fwd.Data[2] |= 0x10;
-                }
-                else
-                {
-                  to_fwd.Data[2] &= 0xEF;
-                }
-              }
-
-              // 45 on dash
-              if (vehicle_speed < 41.5)
-              {
-                // engage at 30kph, disengage at 25kph
-                // disable lead car to disengage, or disable engagement
-                if ((features & F_ACC_SPEED_LOCKOUT) &&
-                    (stock_acc_type != 1) &&
-                    (!is_hybrid) &&
-                    ((cruise_active && vehicle_speed < 21.0) || ((!cruise_active) && vehicle_speed < 26.0)))
-                {
-                  speed_lockout_tick = HAL_GetTick();
-                }
-
-                if (speed_lockout_tick + 500 > HAL_GetTick())
-                {
-                  // no lead car, clear mini_car 0x20
-                  to_fwd.Data[2] &= 0xDF;
-                  // lead standstill to 0, clear lead_standstill 0x20
-                  to_fwd.Data[3] &= 0xDF;
-                }
-              }
-
-              // overwrite (with content from EON)
-              memcpy(RxData, to_fwd.Data, 7);
-              RxData[7] = toyota_checksum(0x343, RxData, 8);
-            }
-            else
-            {
-              // initializing, inject fake msg
-              if (low_speed_lockout == 3)
-              {
-                // mimic CH-R behavir
-                uint8_t acc_control[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-                if (HAL_GetTick() < 800)
-                {
-                  // acc type: 0, smc: 1
-                  acc_control[2] = 0x01;
-                }
-                else if (HAL_GetTick() > 1800)
-                {
-                  // acc type: 1, smc: 3
-                  acc_control[2] = 0x43;
-                }
-                else
-                {
-                  // acc type: 1, smc: 1
-                  acc_control[2] = 0x41;
-                }
-
-                memcpy(RxData, acc_control, sizeof(acc_control));
-                RxData[7] = toyota_checksum(0x343, RxData, 8);
-              }
-              else
-              {
-                // use stock msg, but update acc type if acc type is 2
-                if ((RxData[2] & 0xC0) == 0x80)
-                {
-                  // clear acc_type 0xc0
-                  RxData[2] &= 0x3F;
-                  // add acc_type 0x40 and allow_long_press 0x01
-                  RxData[2] |= 0x41;
-
-                  // 45 on dash
-                  if (vehicle_speed < 41.5)
-                  {
-                    if ((features & F_LOW_SPEED_LEAD) != 0)
-                    {
-                      // no lead car
-                      if ((RxData[2] & 0x20) == 0)
-                      {
-                        // lead car
-                        RxData[2] |= 0x20;
-                        // lead standstill to 0, clear lead_standstill 0x20
-                        RxData[3] &= 0xDF;
-                      }
-                    }
-                    else
-                    {
-                      // engage at 30kph, disengage at 25kph
-                      // disable lead car to disengage, or disable engagement
-                      if ((cruise_active && vehicle_speed < 21.0) || ((!cruise_active) && vehicle_speed < 26.0))
-                      {
-                        if ((features & F_ACC_SPEED_LOCKOUT) && (stock_acc_type != 1) && (!is_hybrid))
-                        {
-                          speed_lockout_tick = HAL_GetTick();
-                        }
-                      }
-                      else
-                      {
-                        // no lead car
-                        if ((RxData[2] & 0x20) == 0)
-                        {
-                          // lead car
-                          RxData[2] |= 0x20;
-                          // lead standstill to 0, clear lead_standstill 0x20
-                          RxData[3] &= 0xDF;
-                        }
-                      }
-
-                      if (speed_lockout_tick + 500 > HAL_GetTick())
-                      {
-                        // no lead car, clear mini_car 0x20
-                        RxData[2] &= 0xDF;
-                        // lead standstill to 0, clear lead_standstill 0x20
-                        RxData[3] &= 0xDF;
-                      }
-                    }
-                  }
-
-                  // update checksum
-                  RxData[7] = toyota_checksum(0x343, RxData, 8);
-                }
-              }
-            }
-          }
-          // clear acc_control queue while aeb running
           else
           {
-            can_clear(&can_acc_control_q);
+            // The optional mirror must not take the last free mailbox.
+            process_can(fwd_can, false);
+            can_ring *out = can_queues[fwd_can];
+            if ((features & F_MIRROR_ACC_MSG) && out->r_ptr == out->w_ptr &&
+                HAL_CAN_GetTxMailboxesFreeLevel(can_handles[fwd_can]) > 1U)
+            {
+              to_fwd.Size = 8;
+              to_fwd.Id = CAN_FILTER_ACC_CONTROL_COPY;
+              memcpy(to_fwd.Data, RxData, 7);
+              to_fwd.Data[7] = toyota_checksum(CAN_FILTER_ACC_CONTROL_COPY, to_fwd.Data, 8);
+              can_send_errs += can_push(can_queues[fwd_can], &to_fwd) ? 0U : 1U;
+              process_can(fwd_can, false);
+            }
+            const control_options options = {
+              .speed_lockout = (features & F_ACC_SPEED_LOCKOUT) != 0,
+              .fake_lead = (features & F_LOW_SPEED_LEAD) != 0,
+              .copy_distance = (features & F_SET_DISTANCE_REQ) || !(features & F_MIRROR_ACC_MSG)
+            };
+            // Never leave a rewritten command waiting in the software TX FIFO.
+            uint8_t candidate[8];
+            memcpy(candidate, RxData, sizeof(candidate));
+            const control_action action = control_handle_acc(candidate, now,
+                                                             aeb_timeout < MAX_AEB_TIMEOUT, &options);
+            if (action == CONTROL_DIRECT_ALREADY_SENT)
+              continue;
+            if (action == CONTROL_UPDATE_CHECKSUM && out->r_ptr == out->w_ptr &&
+                HAL_CAN_GetTxMailboxesFreeLevel(can_handles[fwd_can]) > 0U)
+            {
+              to_fwd.Id = RxHeader.StdId;
+              to_fwd.Size = 8;
+              memcpy(to_fwd.Data, candidate, 7);
+              to_fwd.Data[7] = toyota_checksum(0x343, candidate, 8);
+              if (can_push(can_queues[fwd_can], &to_fwd)) {
+                process_can(fwd_can, false);
+                continue;
+              }
+            }
+            // If all mailboxes are busy, retain the unchanged radar frame.
           }
         }
 
@@ -1345,15 +1184,14 @@ void can_rx(uint8_t can_number, uint32_t fifo)
 
       } // can 1
 
-    } // if (crash_state != CRASH_STATE_PASSTHRU)
-
-    if (RxHeader.DLC > 0)
-    {
-      to_fwd.Size = RxHeader.DLC;
-      to_fwd.Id = RxHeader.StdId;
-      memcpy(to_fwd.Data, RxData, to_fwd.Size);
-      can_send_errs += can_push(can_queues[fwd_can], &to_fwd) ? 0U: 1U;
     }
+
+    to_fwd.Size = (uint8_t)RxHeader.DLC;
+    to_fwd.extended = RxHeader.IDE == CAN_ID_EXT;
+    to_fwd.remote = RxHeader.RTR == CAN_RTR_REMOTE;
+    to_fwd.Id = to_fwd.extended ? RxHeader.ExtId : RxHeader.StdId;
+    if (!to_fwd.remote) memcpy(to_fwd.Data, RxData, to_fwd.Size);
+    can_send_errs += can_push(can_queues[fwd_can], &to_fwd) ? 0U : 1U;
   } // while (true)
 
   process_can(fwd_can, false);
@@ -1375,10 +1213,11 @@ void HAL_CAN_RxFifo1MsgPendingCallback(CAN_HandleTypeDef *CanHandle)
   * @brief  The application entry point.
   * @retval int
   */
+#ifndef GATEWAY_HOST_TEST
 int main(void)
 {
   /* USER CODE BEGIN 1 */
-  /* c init, which is disabled in startup file */
+  /* Application state after the bootstub handoff. */
   can_rx_errs = 0;
   can_send_errs = 0;
   can_rx_cnt = 0;
@@ -1387,14 +1226,11 @@ int main(void)
   can_err_cnt = 0;
   can_overflow_cnt = 0;
 
-  low_speed_lockout = 3;
-  vehicle_speed = 0;
-  cruise_active = false;
+  control_reset();
 
   acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
   pre_collision_timeout = MAX_AEB_CONTROL_TIMEOUT;
   pre_collision_2_timeout = MAX_AEB_CONTROL_TIMEOUT;
-  pre_collision_2_present = false;
 
   aeb_timeout = MAX_AEB_TIMEOUT;
 
@@ -1412,24 +1248,13 @@ int main(void)
   isotp_tx_st = 0;
   isotp_tx_tick = 0;
 
-  // car model detect
-  is_hybrid = false;
-  stock_acc_type = 0;
-  speed_lockout_tick = 0;
-
-  // feature config page
-  config_page_address = 0x8000000 + LL_GetFlashSize() * 1024 - FLASH_PAGE_SIZE;
-
-  load_features();
-
-  if (features & F_FORCE_PASSTHRU)
-  {
-    crash_state = CRASH_STATE_PASSTHRU;
-  }
-  else
-  {
-    update_crash_state();
-  }
+  boot_flags = reset_flags(RCC->CSR);
+  __HAL_RCC_CLEAR_RESET_FLAGS();
+  boot_count = (uint8_t)reserved_sram[1];
+  uint16_t initial = DEFAULT_FEATURES;
+  ConfigResult loaded = configuration_load(&initial);
+  operation_start(&operation, initial, loaded, boot_count);
+  crash_state = operation.mode == STATE_FAULT ? CRASH_STATE_PASSTHRU : CRASH_STATE_PENDING;
 
   /* USER CODE END 1 */
 
@@ -1494,7 +1319,8 @@ int main(void)
               CAN_IT_TX_MAILBOX_EMPTY |
               CAN_IT_ERROR |
               CAN_IT_LAST_ERROR_CODE |
-              CAN_IT_ERROR_PASSIVE |
+              CAN_IT_RX_FIFO0_OVERRUN | CAN_IT_RX_FIFO1_OVERRUN |
+              CAN_IT_BUSOFF | CAN_IT_ERROR_PASSIVE |
               CAN_IT_ERROR_WARNING) != HAL_OK)
   {
     /* Notification Error */
@@ -1538,7 +1364,8 @@ int main(void)
               CAN_IT_TX_MAILBOX_EMPTY |
               CAN_IT_ERROR |
               CAN_IT_LAST_ERROR_CODE |
-              CAN_IT_ERROR_PASSIVE |
+              CAN_IT_RX_FIFO0_OVERRUN | CAN_IT_RX_FIFO1_OVERRUN |
+              CAN_IT_BUSOFF | CAN_IT_ERROR_PASSIVE |
               CAN_IT_ERROR_WARNING) != HAL_OK)
   {
     /* Notification Error */
@@ -1554,6 +1381,7 @@ int main(void)
     Error_Handler();
   }
 
+  watchdog_start(&watchdog, HAL_GetTick());
   enable_interrupts();
 
   /* Infinite loop */
@@ -1562,17 +1390,10 @@ int main(void)
   {
     /* USER CODE END WHILE */
 
-#ifndef DEBUG
-    // feed the dog, at least every 10 milliseconds
-    HAL_IWDG_Refresh(&hiwdg);
-#endif
-
-
     process_can(0, false);
-
     process_can(1, false);
-
-    HAL_Delay(5);
+    service_gateway();
+    HAL_Delay(MAIN_LOOP_DELAY_MS);
     /* USER CODE BEGIN 3 */
   }
   /* USER CODE END 3 */
@@ -1732,6 +1553,7 @@ static void MX_CAN2_Init(void)
   * @param None
   * @retval None
   */
+#ifndef DEBUG
 static void MX_IWDG_Init(void)
 {
 
@@ -1742,11 +1564,11 @@ static void MX_IWDG_Init(void)
   /* USER CODE BEGIN IWDG_Init 1 */
 
   /* USER CODE END IWDG_Init 1 */
-  // reset every 10 ms
-  // 72000000/256/2812 = 100 Hz
+  // Independent LSI, 30–60 kHz. 100 ms nominal, 66.67–133.33 ms theoretical.
+  _Static_assert(WD_DIVISOR == 4U, "Update HAL prescaler and CubeMX together");
   hiwdg.Instance = IWDG;
-  hiwdg.Init.Prescaler = IWDG_PRESCALER_256;
-  hiwdg.Init.Reload = 2812;
+  hiwdg.Init.Prescaler = IWDG_PRESCALER_4;
+  hiwdg.Init.Reload = WD_RELOAD;
   if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
   {
     Error_Handler();
@@ -1756,6 +1578,7 @@ static void MX_IWDG_Init(void)
   /* USER CODE END IWDG_Init 2 */
 
 }
+#endif
 
 /**
   * @brief TIM6 Initialization Function
@@ -1852,3 +1675,5 @@ void assert_failed(uint8_t *file, uint32_t line)
 #endif /* USE_FULL_ASSERT */
 
 /************************ (C) COPYRIGHT STMicroelectronics *****END OF FILE****/
+
+#endif /* GATEWAY_HOST_TEST */

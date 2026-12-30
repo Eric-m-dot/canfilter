@@ -1,0 +1,18 @@
+# STM32F105 bench record
+
+**No measurements yet.** Use an isolated bench with independent time capture on both CAN interfaces. Keep logs and timestamps together with the exact firmware commit, clock configuration, target marking, supply, temperature, bootstub version, feature mask and test fixture. The [development log](development.md) contains the separate calculations and simulated checks.
+
+| Check | What to record | Measured result |
+| --- | --- | --- |
+| Release watchdog expiry | LSI frequency, final refresh to reset edge, RCC flags, range across trials | Pending |
+| Recovery | Reset edge to first correct forwarding in each direction, including boot verification | Pending |
+| Total interruption | Last correct frame before reset to first after recovery, losses, duplicates and ordering | Pending |
+| Repeated resets | Retained count, fault mode, loader threshold and clean-run recovery | Pending |
+| Peak CAN traffic | Maximum loop time, interrupt latency, refresh gap, mailbox delay, error and overflow counts | Pending |
+| Controller faults | Silent bus, bus-off, stalled mailbox, stopped RX processing, recovery and any reset loops | Pending |
+| Configuration | Program and readback timing, watchdog margin, FIFO overrun and rejection once ordinary traffic begins | Pending |
+| Offline erase characterization | Duration on disposable test storage with a recoverable backup. No application erase path exists in Phase 1. | Pending |
+| Interrupted saves | Power and watchdog interruptions at different write stages. Compare prior settings, loaded result and effective mode after reboot. | Pending |
+| Factory communication | Compare captured radar and pre-collision traffic with input, byte order, cadence and delivery under load. Check external controller coexistence, missing inputs and mode changes. | Pending |
+
+Keep the 100 ms setting provisional until measured worst-case delays and recovery behavior are understood. Record discrepancies and unresolved failures before considering any other use.

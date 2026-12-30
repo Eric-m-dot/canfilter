@@ -16,5 +16,6 @@ if __name__ == "__main__":
     if len(p.can_recv()) == 0:
       break
 
-  st = CanFilter.get_state(p)
-  pprint.pprint(st)
+  pprint.pprint(CanFilter.get_state(p))
+  if "--health" in sys.argv:
+    pprint.pprint(CanFilter.get_health(p))

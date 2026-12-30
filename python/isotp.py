@@ -26,11 +26,13 @@ def msg(x):
   return ret.ljust(8, b"\x00")
 
 kmsgs = []
-def recv(panda, cnt, addr, nbus):
+def recv(panda, cnt, addr, nbus, deadline=None):
   global kmsgs
   ret = []
 
   while len(ret) < cnt:
+    if deadline is not None and time.monotonic() >= deadline:
+      raise TimeoutError("CAN filter diagnostic timeout")
     kmsgs += panda_recv(panda)
     nmsgs = []
     for ids, ts, dat, bus in kmsgs:
@@ -119,14 +121,14 @@ def isotp_send(panda, x, addr, bus=0, recvaddr=None, subaddr=None, rate=None):
           panda_send(panda, addr, dat, bus)
           time.sleep(rate)
 
-def isotp_recv(panda, addr, bus=0, sendaddr=None, subaddr=None, bs=0, st=0):
+def isotp_recv(panda, addr, bus=0, sendaddr=None, subaddr=None, bs=0, st=0, deadline=None):
   if sendaddr is None:
     sendaddr = addr - 8
 
   if subaddr is not None:
     dat = isotp_recv_subaddr(panda, addr, bus, sendaddr, subaddr)
   else:
-    msg = recv(panda, 1, addr, bus)[0]
+    msg = recv(panda, 1, addr, bus, deadline)[0]
 
     if msg[0] & 0xf0 == 0x10:
       # first
@@ -142,14 +144,14 @@ def isotp_recv(panda, addr, bus=0, sendaddr=None, subaddr=None, bs=0, st=0):
         while (tlen - len(dat) + 6) // 7 > 0:
           panda_send(panda, sendaddr, CONTINUE, bus)
           cnt = min((tlen - len(dat) + 6) // 7, bs)
-          for mm in recv(panda, cnt, addr, bus):
+          for mm in recv(panda, cnt, addr, bus, deadline):
             assert mm[0] == (0x20 | (idx & 0xF))
             dat += mm[1:]
             idx += 1
       else:
         CONTINUE = b"\x30" + b"\x00" * 7
         panda_send(panda, sendaddr, CONTINUE, bus)
-        for mm in recv(panda, (tlen - len(dat) + 6) // 7, addr, bus):
+        for mm in recv(panda, (tlen - len(dat) + 6) // 7, addr, bus, deadline):
           assert mm[0] == (0x20 | (idx & 0xF))
           dat += mm[1:]
           idx += 1

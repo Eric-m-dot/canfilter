@@ -1,24 +1,20 @@
 # canfilter
 
-This is a radar can message interceptor designed for Toyota NODSU Camry/CH-R. It is based on an STM32 mileage manipulator board.
+This development branch targets the existing STM32F105 Toyota TSS-P radar gateway. The original firmware is preserved on `master` at `5a19bfb`.
 
-- For CH-R, it enables full speed ACC with openpilot.
-- For Camry Hybrid/XLE/XSE, it enables full speed ACC with stock system and openpilot.
-- For Camry LE/SE, it bypass 28mph(45kph) speed limit. But the ABS module ignores braking request under 15mph(24kph). This limit applies to both stock system and openpilot.
+**Bench development only.** Neither the new behavior nor compatibility with any vehicle or external controller has been established. The original targets were selected Camry and C-HR models without a separate DSU. The original author reported braking limitations on LE/SE vehicles.
+
+See the [development roadmap and Phase 1 results](docs/development.md) for build instructions, tests, changes to the CAN interface and remaining checks. The [bench record](docs/bench.md) is reserved for physical measurements.
 
 ![Radar Interceptor](https://github.com/Smartype/canfilter/blob/master/board/resources/radar-interceptor.jpg?raw=true)
 
 ## Features
-- boot loader from commaai panda project, to support firmware updating on CAN bus
-- crash detection, on crash it will switch to passthrough failsafe mode
-- mode selector, it can be switched into a passthrough mode, then it is invisable on CAN bus
-- init magic, enable ACC_CONTROL ACC_TYPE override, which make PCM believe the ACC is full speed range
-- manually speed lockout, lock the engage speed at 30mph, disengage speed at 25mph
-- fake low speed lead in stock ACC mode, so that you can engage at when there is no lead car
-- control with ACC_CONTROL, when ACC_CONTROL is seen on can BUS 0, it mutes the stock radar ACC_CONTROL msg.
-- control with ACC_CONTROL_SAFE, when ACC_CONTROL_SAFE is seen on can BUS 0, it mutes stock radar ACC_CONTROL msg, and if AEB engages, it mutes ACC_CONTROL_SAFE and allow stock ACC_CONTROL msg
-- ACC_CONTROL_COPY, it mirrors the stock ACC_CONTROL msg with a different msg id, so it can be logged/used in openpilot(for example, the DISTANCE_REQ bit)
-- stock ACC_CONTROL alert override, if OP long is engaged, while the stock ACC emits an alert(CUT IN), it will be merged into final ACC_CONTROL msg
+
+- Bidirectional classic CAN forwarding, including standard, extended, remote and zero-length frames.
+- Software passthrough, fault handling and on-demand diagnostics. Local management and diagnostic requests remain reserved.
+- Conditional ACC processing with age checks for external requests and vehicle inputs. Factory pre-collision frames pass through unchanged by the filtering logic.
+- Persistent configuration on an isolated bench only. Read the [save conditions](docs/development.md#settings-and-maintenance) before using the configuration utility.
+- Existing bootstub and firmware container format. The original installation notes below describe the hardware and tooling. No hardware installation or upgrade was tested during Phase 1.
 
 ## Wiring
 Please check pictures in board/resources. The radar has 2 can buses, CAN2 (not the bus between radar and camera) is what we are going to intercept.
@@ -34,44 +30,10 @@ The board comes with flash read out protection, you will need STM32 ST-LINK Util
 3. Erase chip
 4. Flash
 
-```
-eric@ubuntu:~$ st-info --probe
-Found 1 stlink programmers
- serial: <removed>
-openocd: <removed>
-  flash: 0 (pagesize: 2048)
-   sram: 65536
- chipid: 0x0418
-  descr: F1 Connectivity line device
-
-eric@ubuntu:~$ st-flash write BootStub.bin  0x8000000
-st-flash 1.6.0
-2022-05-21T06:13:18 INFO common.c: Loading device parameters....
-2022-05-21T06:13:18 INFO common.c: Device connected is: F1 Connectivity line device, id 0x10016418
-2022-05-21T06:13:18 INFO common.c: SRAM size: 0x10000 bytes (64 KiB), Flash: 0x40000 bytes (256 KiB) in pages of 2048 bytes
-2022-05-21T06:13:18 INFO common.c: Attempting to write 9160 (0x23c8) bytes to stm32 address: 134217728 (0x8000000)
-Flash page at addr: 0x08002000 erased
-2022-05-21T06:13:18 INFO common.c: Finished erasing 5 pages of 2048 (0x800) bytes
-2022-05-21T06:13:18 INFO common.c: Starting Flash write for VL/F0/F3/F1_XL core id
-2022-05-21T06:13:18 INFO flash_loader.c: Successfully loaded flash loader in sram
-  5/5 pages written
-2022-05-21T06:13:18 INFO common.c: Starting verification of write complete
-2022-05-21T06:13:18 INFO common.c: Flash written and verified! jolly good!
-eric@ubuntu:~$ it2ul
-eric@ubuntu:~$ st-flash write CanFilter.bin.signed 0x8004000
-st-flash 1.6.0
-2022-05-21T06:13:49 INFO common.c: Loading device parameters....
-2022-05-21T06:13:49 INFO common.c: Device connected is: F1 Connectivity line device, id 0x10016418
-2022-05-21T06:13:49 INFO common.c: SRAM size: 0x10000 bytes (64 KiB), Flash: 0x40000 bytes (256 KiB) in pages of 2048 bytes
-2022-05-21T06:13:49 INFO common.c: Attempting to write 17168 (0x4310) bytes to stm32 address: 134234112 (0x8004000)
-Flash page at addr: 0x08008000 erased
-2022-05-21T06:13:50 INFO common.c: Finished erasing 9 pages of 2048 (0x800) bytes
-2022-05-21T06:13:50 INFO common.c: Starting Flash write for VL/F0/F3/F1_XL core id
-2022-05-21T06:13:50 INFO flash_loader.c: Successfully loaded flash loader in sram
-  9/9 pages written
-2022-05-21T06:13:50 INFO common.c: Starting verification of write complete
-2022-05-21T06:13:51 INFO common.c: Flash written and verified! jolly good!
-
+```sh
+st-info --probe
+st-flash write BootStub.bin  0x8000000
+st-flash write CanFilter.bin.signed 0x8004000
 ```
 
 ## Upgrading
@@ -80,11 +42,12 @@ Turn on the car into accessory mode, so that the intercepter is powered on with 
 The board supports auto FW upgrading. If commaai accepts this, this function can be added to stock OP, to re-flash the FW on-demand.
 
 ## Feature switches
-- LOCKSPEED: this applies to Camry XLE/XSE/LE/SE. when set, lock speed to engage above 30kph, disengage below 25kph (lost lead alert in dash). XSE/XLE users should unset this to get full speed. (If I have a method to do this automatically in the future, you won't need this)
-- FAKELEAD: when speed below 45kph, fake a lead car, then you can press SET to engage. This is very dangerous if the button pressed unexpected.
-- PASSTHRU: all features disable. The board is invisible on CAN bus. It still accepts feature updating, FW upgrading. 
-- MIRRORMSG: Mirror stock ACC_CONTROL to another msg. OP detect this msg to enable long control. You can unset this to use stock long control instead.
-- DISTANCEREQ: Automatically handle lead car distance button.
+
+- `LOCKSPEED` applies the firmware's low-speed lockout logic. Signal units and threshold behavior require bench checks.
+- `FAKELEAD` enables simulated lead indications. It is disabled by default. Synthetic indications can misrepresent the actual driving environment.
+- `PASSTHRU` stops normal ACC changes and unsolicited status reports. Explicit diagnostics remain available.
+- `MIRRORMSG` copies valid radar ACC frames for logging when transmit capacity permits.
+- `DISTANCEREQ` passes the radar's distance request into translated ACC messages.
 
 ## License
 Code in this repository is released under the MIT license.

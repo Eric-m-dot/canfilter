@@ -61,7 +61,6 @@ _estack = 0x2000FFF0;    /* end of RAM */
 _app_start = 0x08004000; /* Reserve Sector 0(16K) for bootloader */
 
 /* Generate a link error if heap and stack don't fit into RAM */
-/* ERIC */
 /* _Min_Heap_Size = 0x200; */      /* required amount of heap  */
 _Min_Heap_Size = 0x0;      /* required amount of heap  */
 _Min_Stack_Size = 0x400; /* required amount of stack */
@@ -69,9 +68,15 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 /* Specify the memory areas */
 MEMORY
 {
-RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 64K
-FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 256K
+RAM (xrw)      : ORIGIN = 0x20000000, LENGTH = 64K - 16
+FLASH (rx)      : ORIGIN = 0x8000000, LENGTH = 256K - 2K
+CONFIG (r)      : ORIGIN = 0x0803F800, LENGTH = 2K
 }
+
+_config_start = ORIGIN(CONFIG);
+/* Signing appends an 8-byte version tag and a 128-byte signature. */
+_image_end = LOADADDR(.data) + SIZEOF(.data) + 136;
+ASSERT(_image_end <= _config_start, "Signed firmware overlaps the settings page")
 
 /* Define output sections */
 SECTIONS
@@ -186,7 +191,6 @@ SECTIONS
   /* Remove information from the standard libraries */
   /DISCARD/ :
   {
-    /* ERIC */
     /*
     libc.a ( * )
     libm.a ( * )

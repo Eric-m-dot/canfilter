@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 import sys
 import time
-import struct
-import argparse
 from panda import Panda
 from canfilter import CanFilter, FEATURE_LOCKSPEED, FEATURE_FAKELEAD, FEATURE_PASSTHRU, FEATURE_MIRROR_MSG, FEATURE_SET_DISTANCE
 
@@ -15,7 +13,9 @@ if __name__ == "__main__":
     sys.exit(1)
 
   FEATURES = sys.argv[1].split(",")
-  save = bool(int(sys.argv[2]))
+  if sys.argv[2] not in ('0', '1'):
+    sys.exit('save-flash must be 0 (temporary) or 1 (isolated bench)')
+  save = sys.argv[2] == '1'
   features = 0
   for f in FEATURES:
     if f == 'LOCKSPEED':
@@ -29,7 +29,7 @@ if __name__ == "__main__":
     elif f == 'DISTANCEREQ':
       features |= FEATURE_SET_DISTANCE
     else:
-      raise f
+      sys.exit(f"Unknown feature {f!r}")
 
   p = Panda()
   p.set_safety_mode(Panda.SAFETY_ALLOUTPUT)
@@ -38,4 +38,19 @@ if __name__ == "__main__":
     if len(p.can_recv()) == 0:
       break
 
+  previous = CanFilter.get_health(p)['request_sequence']
   CanFilter.set_features(p, features, save)
+  deadline = time.monotonic() + 1.0
+  while time.monotonic() < deadline:
+    time.sleep(0.03)
+    status = CanFilter.get_health(p)
+    if status['request_sequence'] == previous or status['request_status'] == 'PENDING':
+      continue
+    if status['request_sequence'] != (previous + 1) % 256 or status['requested_features'] != features:
+      sys.exit('Another configuration request intervened. Check the active settings.')
+    if status['request_status'] != ('OK' if save else 'TEMPORARY') or status['active_features'] != features:
+      sys.exit(f"Configuration unconfirmed ({status['request_status']}). Active mode {status['mode']}.")
+    print(f"{status['request_status']}   Active mode {status['mode']}")
+    break
+  else:
+    sys.exit('No configuration acknowledgement. Check the active settings.')

@@ -1,0 +1,201 @@
+/* Drive the real receive, timer, forwarding and main-loop service paths. */
+#define GATEWAY_HOST_TEST
+#include "../board/Core/Src/main.c"
+#include <stdio.h>
+
+static unsigned writes;
+static ConfigResult mock_result;
+static bool in_rx;
+
+bool configuration_valid(uint16_t value)
+{
+  return (value & ~CONFIG_FEATURE_MASK) == 0U;
+}
+
+ConfigResult configuration_save(uint16_t value)
+{
+  assert(!in_rx && depth == 0 && operation.mode == STATE_MAINTENANCE);
+  assert(configuration_write_permitted());
+  assert(value == operation.requested);
+  ++writes;
+  return mock_result;
+}
+
+static void receive(CAN_HandleTypeDef *bus, CAN_RxHeaderTypeDef frame, const uint8_t data[8])
+{
+  memcpy(input, data, 8);
+  rx = frame;
+  source = bus;
+  in_rx = true;
+  if (bus == &hcan1) HAL_CAN_RxFifo0MsgPendingCallback(bus);
+  else HAL_CAN_RxFifo1MsgPendingCallback(bus);
+  in_rx = false;
+  assert(!source && !depth);
+}
+
+static void request(uint8_t value, uint8_t save)
+{
+  const uint8_t config[8] = {0xCE, 0xFA, 0xAD, 0xDE, 0x1F, save, 0, value};
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId = CAN_FILTER_INPUT_MAGIC, .DLC = 8}, config);
+}
+
+static void checkpoint(void)
+{
+  ticks += 10;
+  HAL_TIM_PeriodElapsedCallback(&htim6);
+  service_gateway();
+  assert(!depth);
+}
+
+static void test_maintenance(void)
+{
+  operation_start(&operation, DEFAULT_FEATURES, CONFIG_EMPTY, 1);
+  request(0, 1);
+  assert(operation.result == SAVE_DENIED);
+  ticks = BENCH_SETTLE_MS;
+  request(1, 1);
+  assert(operation.result == CONFIG_INVALID);
+  request(F_FORCE_PASSTHRU, 1);
+  assert(operation.result == SAVE_PENDING && !writes && operation.mode == STATE_NORMAL);
+  request(0, 0);
+  assert(operation.requested == F_FORCE_PASSTHRU);
+  checkpoint();
+  assert(operation.mode == STATE_PASSTHROUGH && writes == 1 && operation.result == CONFIG_OK);
+  mock_result = CONFIG_PROGRAM_ERROR;
+  request(0, 1);
+  checkpoint();
+  assert(operation.mode == STATE_PASSTHROUGH && operation.result == CONFIG_PROGRAM_ERROR);
+  assert(operation.features == F_FORCE_PASSTHRU && writes == 2);
+  request(0, 0);
+  assert(operation.mode == STATE_NORMAL && operation.result == SAVE_TEMPORARY);
+  request(F_FORCE_PASSTHRU, 0);
+  assert(operation.mode == STATE_PASSTHROUGH && writes == 2);
+  request(0, 1);
+  hcan1.free = 2;
+  checkpoint();
+  assert(operation.result == SAVE_DENIED && writes == 2);
+  hcan1.free = 3;
+  request(0, 1);
+  receive(&hcan2, (CAN_RxHeaderTypeDef){.StdId=0x343, .DLC=8}, (uint8_t[8]){0});
+  checkpoint();
+  assert(operation.result == SAVE_DENIED && writes == 2);
+  request(0, 1);
+  assert(operation.result == SAVE_DENIED);
+  operation_start(&operation, 0, CONFIG_OK, 1);
+  ticks = BENCH_END_MS;
+  request(0, 1);
+  assert(operation.result == SAVE_DENIED);
+  operation_start(&operation, 0, CONFIG_CORRUPT, 1);
+  assert(operation.mode == STATE_FAULT);
+  for (uint8_t boots = 1; boots <= 19; ++boots) {
+    operation_start(&operation, 0, CONFIG_OK, boots);
+    assert(operation.mode == (boots >= 10 ? STATE_FAULT : STATE_NORMAL));
+  }
+  request(0, 0);
+  assert(operation.mode == STATE_FAULT && operation.result == SAVE_DENIED);
+  request(0, 1);
+  checkpoint();
+  assert(operation.mode == STATE_FAULT && writes == 2);
+}
+
+static void test_frames(void)
+{
+  static const uint8_t data[8] = {0x12,0x34,0x56,0x78,0x9A,0xBC,0xDE,0xFF};
+  uint32_t n = sent;
+  receive(&hcan2, (CAN_RxHeaderTypeDef){.StdId=0x343, .DLC=8}, data);
+  assert(sent == ++n && destination == &hcan1 && last_tx.StdId == 0x343 && !memcmp(output,data,8));
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=42}, data);
+  assert(sent == ++n && destination == &hcan2 && last_tx.DLC == 0 && last_tx.StdId == 42);
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.IDE=CAN_ID_EXT,.ExtId=0x1FFFFFFF,.DLC=8}, data);
+  assert(sent == ++n && last_tx.IDE == CAN_ID_EXT && last_tx.ExtId == 0x1FFFFFFF);
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.RTR=CAN_RTR_REMOTE,.StdId=0x343,.DLC=6}, data);
+  assert(sent == ++n && last_tx.RTR == CAN_RTR_REMOTE && last_tx.DLC == 6);
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.DLC=9}, data);
+  assert(sent == n && can_rx_errs == 1);
+  operation_start(&operation, 0, CONFIG_OK, 1);
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0x2A3,.DLC=8}, data);
+  assert(sent == n);
+  receive(&hcan2, (CAN_RxHeaderTypeDef){.StdId=0x344,.DLC=8}, data);
+  assert(sent == ++n && last_tx.StdId == 0x344 && !memcmp(output,data,8) && aeb_timeout == 0);
+  receive(&hcan2, (CAN_RxHeaderTypeDef){.StdId=0x283,.DLC=7}, data);
+  assert(sent == ++n && last_tx.StdId == 0x283 && !memcmp(output,data,7));
+}
+
+static void test_acc_forwarding(void)
+{
+  const uint8_t idle1[8] = {0,0,0,0,0,0,0x8C};
+  const uint8_t idle2[8] = {0,0,1,0,0,0,0,0x50};
+  uint8_t stock[8] = {0,0,0x80};
+  stock[7] = toyota_checksum(0x343, stock, 8);
+  const CAN_RxHeaderTypeDef frame = {.StdId=0x343, .DLC=8};
+  control_reset();
+  aeb_timeout = MAX_AEB_TIMEOUT;
+  operation_start(&operation, DEFAULT_FEATURES, CONFIG_OK, 1);
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0xB4, .DLC=8}, (uint8_t[8]){0});
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0x1D2, .DLC=8}, (uint8_t[8]){0});
+  receive(&hcan1, (CAN_RxHeaderTypeDef){.StdId=0x1D3, .DLC=8}, (uint8_t[8]){0});
+  receive(&hcan2, (CAN_RxHeaderTypeDef){.StdId=0x283, .DLC=7}, idle1);
+  receive(&hcan2, (CAN_RxHeaderTypeDef){.StdId=0x344, .DLC=8}, idle2);
+  uint32_t before = sent;
+  hcan1.free = 1;
+  receive(&hcan2, frame, stock);
+  assert(sent == before + 1 && last_tx.StdId == 0x343 && output[2] == 0x41);
+  assert(output[7] == toyota_checksum(0x343, output, 8));
+  hcan1.free = 0;
+  receive(&hcan2, frame, stock);
+  assert(sent == before + 1);
+  request(F_FORCE_PASSTHRU, 0);
+  hcan1.free = 3;
+  process_can(0, false);
+  assert(sent == before + 2 && memcmp(output, stock, 8) == 0);
+  receive(&hcan2, frame, stock);
+  assert(sent == before + 3 && memcmp(output, stock, 8) == 0);
+  request(DEFAULT_FEATURES, 0);
+  stock[7] ^= 1U;
+  receive(&hcan2, frame, stock);
+  assert(sent == before + 4 && memcmp(output, stock, 8) == 0);
+}
+
+static void test_diagnostics(void)
+{
+  uint8_t result[256], query = 2;
+  assert(isotp_on_message(&query,1,result,256) == 60);
+  operation_start(&operation, F_FORCE_PASSTHRU, CONFIG_OK, 2);
+  boot_flags = reset_flags(1U << 29);
+  boot_count = 2;
+  const CAN_RxHeaderTypeDef frame = {.StdId=CAN_FILTER_ISOTP_RX,.DLC=8};
+  receive(&hcan1, frame, (uint8_t[8]){1,3});
+  process_can(0,false);
+  assert(last_tx.StdId == CAN_FILTER_ISOTP_TX && output[0] == 0x10 && output[1] == 12);
+  assert(output[2] == 1 && output[3] == 8 && output[4] == 2 && output[5] == STATE_PASSTHROUGH);
+  receive(&hcan1, frame, (uint8_t[8]){0x30});
+  process_can(0,false);
+  assert(output[0] == 0x21 && output[3] == F_FORCE_PASSTHRU && isotp_tx_remain == 0);
+}
+
+int main(void)
+{
+  CAN_TypeDef a = {0}, b = {0};
+  hcan1 = (CAN_HandleTypeDef){&a,3};
+  hcan2 = (CAN_HandleTypeDef){&b,3};
+  watchdog_start(&watchdog,0);
+  test_maintenance();
+  test_frames();
+  test_acc_forwarding();
+  test_diagnostics();
+#ifndef DEBUG
+  assert(refreshes > 0);
+#else
+  assert(refreshes == 0);
+#endif
+  uint32_t before = refreshes;
+  a.ESR = CAN_ESR_BOFF;
+  checkpoint();
+  assert(watchdog.blocked == WD_CAN_DOWN && before == refreshes);
+  a.ESR = 0;
+  flash.SR = FLASH_SR_BSY;
+  checkpoint();
+  assert(watchdog.blocked == WD_FLASH_BUSY && before == refreshes);
+  puts("Gateway: maintenance, forwarding, diagnostics and watchdog callbacks passed");
+  return 0;
+}

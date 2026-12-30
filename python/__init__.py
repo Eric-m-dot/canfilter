@@ -74,18 +74,9 @@ class FilterHandle(object):
   def transact(self, dat):
     panda_isotp_send(self.panda, CAN_FILTER_ISOTP_RX, dat, 0, recvaddr=CAN_FILTER_ISOTP_TX)
 
-    def _handle_timeout(signum, frame):
-      # will happen on reset
-      raise Exception("timeout")
+    return isotp_recv(self.panda, CAN_FILTER_ISOTP_TX, 0, sendaddr=CAN_FILTER_ISOTP_RX,
+                      bs=1, st=20, deadline=time.monotonic() + 1.0)
 
-    signal.signal(signal.SIGALRM, _handle_timeout)
-    signal.alarm(1)
-    try:
-      ret = panda_isotp_recv(self.panda, CAN_FILTER_ISOTP_TX, 0, sendaddr=CAN_FILTER_ISOTP_RX, subaddr=None, bs=1, st=20)
-    finally:
-      signal.alarm(0)
-
-    return ret
 
 class CanFilter(object):
   @staticmethod
@@ -233,6 +224,31 @@ class CanFilter(object):
         i += 1
 
     return d
+
+  @staticmethod
+  def get_health(panda):
+    """Read the Phase 1 diagnostic extension without changing legacy get_state()."""
+    data = FilterHandle(panda).transact(bytes([3]))
+    if len(data) != 12 or data[0] != 1:
+      raise ValueError("Unsupported CAN filter health response")
+    _, flags, count, mode, loaded, result, seq, blocked, active, requested = struct.unpack('<8BHH', data)
+    causes = ('PIN', 'POWER', 'SOFTWARE', 'IWDG', 'WWDG', 'LOW_POWER')
+    states = ('INITIALIZING', 'NORMAL', 'PASSTHROUGH', 'MAINTENANCE', 'FAULT')
+    codes = dict(enumerate(('OK', 'EMPTY', 'FULL', 'CORRUPT', 'INVALID', 'LAYOUT_ERROR',
+                            'UNLOCK_ERROR', 'ERASE_ERROR', 'PROGRAM_ERROR', 'VERIFY_ERROR',
+                            'LOCK_ERROR', 'RECOVERED', 'CONTEXT_ERROR')))
+    codes.update({128: 'NONE', 129: 'PENDING', 130: 'DENIED', 131: 'TEMPORARY'})
+    return {
+      'reset_causes': [name for bit, name in enumerate(causes) if flags & (1 << bit)],
+      'boot_count': count,
+      'mode': states[mode] if mode < len(states) else 'UNKNOWN',
+      'load_status': codes.get(loaded, 'UNKNOWN'),
+      'request_status': codes.get(result, 'UNKNOWN'),
+      'request_sequence': seq,
+      'watchdog_blocked': blocked,
+      'active_features': active,
+      'requested_features': requested,
+    }
 
   @staticmethod
   def set_features(panda, features, save):

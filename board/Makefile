@@ -20,8 +20,9 @@ TARGET = CanFilter
 ######################################
 # building variables
 ######################################
-# debug build?
-#DEBUG = 1
+# Keep debug objects separate from the default release build.
+DEBUG ?= 0
+PYTHON ?= $(if $(filter Windows_NT,$(OS)),python,python3)
 # optimization
 OPT = -Ofast
 
@@ -30,7 +31,7 @@ OPT = -Ofast
 # paths
 #######################################
 # Build path
-BUILD_DIR = build
+BUILD_DIR = $(if $(filter 1,$(DEBUG)),build/debug,build)
 
 ######################################
 # source
@@ -63,7 +64,11 @@ Drivers/STM32F1xx_HAL_Driver/Src/stm32f1xx_ll_dma.c \
 Core/Src/system_stm32f1xx.c \
 Drivers/STM32F1xx_HAL_Driver/Src/stm32f1xx_hal_iwdg.c
 
-C_SOURCES = Core/Src/main.c
+C_SOURCES = Core/Src/main.c \
+Core/Src/configuration.c \
+Core/Src/control.c \
+Core/Src/operating_state.c \
+Core/Src/watchdog.c
 
 BS_C_SOURCES = Core/Src/bootstub.c \
 Core/Src/rsa.c \
@@ -127,6 +132,7 @@ AS_INCLUDES =
 
 # C includes
 C_INCLUDES =  \
+-I$(BUILD_DIR) \
 -ICore/Inc \
 -IDrivers/STM32F1xx_HAL_Driver/Inc \
 -IDrivers/STM32F1xx_HAL_Driver/Inc/Legacy \
@@ -179,7 +185,7 @@ all: $(BUILD_DIR)/$(BSTARGET).elf $(BUILD_DIR)/$(BSTARGET).hex $(BUILD_DIR)/$(BS
 # list of objects
 
 COMMOBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(COMM_C_SOURCES:.c=.o)))
-vpath %.c $(sort $(dir $(COMM_C_SOURCES)))
+vpath %.c $(sort $(dir $(COMM_C_SOURCES) $(C_SOURCES) $(BS_C_SOURCES)))
 
 ## list of ASM program objects
 COMMOBJECTS += $(addprefix $(BUILD_DIR)/,$(notdir $(ASM_SOURCES:.s=.o)))
@@ -190,22 +196,28 @@ $(BUILD_DIR)/rsa.o \
 $(BUILD_DIR)/sha.o \
 $(COMMOBJECTS)
 
-OBJECTS = $(BUILD_DIR)/main.o $(COMMOBJECTS)
+OBJECTS = $(addprefix $(BUILD_DIR)/,$(notdir $(C_SOURCES:.c=.o))) $(COMMOBJECTS)
 
-$(BUILD_DIR)/gitversion.h:
-	./scripts/git-ver.py $(BUILD_DIR)/gitversion.h
+# Check the revision each build. The generator writes only if HEAD changed.
+.PHONY: FORCE
+FORCE:
 
-$(BUILD_DIR)/%.o: %.c Makefile | $(BUILD_DIR) $(BUILD_DIR)/gitversion.h
+$(BUILD_DIR)/gitversion.h: scripts/git-ver.py FORCE | $(BUILD_DIR)
+	$(PYTHON) ./scripts/git-ver.py $@
+
+$(BUILD_DIR)/main.o: $(BUILD_DIR)/gitversion.h
+
+$(BUILD_DIR)/%.o: %.c Makefile | $(BUILD_DIR)
 	$(CC) -c $(CFLAGS) -Wa,-a,-ad,-alms=$(BUILD_DIR)/$(notdir $(<:.c=.lst)) $< -o $@
 
 $(BUILD_DIR)/%.o: %.s Makefile | $(BUILD_DIR)
 	$(AS) -c $(CFLAGS) $< -o $@
 
-$(BUILD_DIR)/$(BSTARGET).elf: $(BSOBJECTS) Makefile
+$(BUILD_DIR)/$(BSTARGET).elf: $(BSOBJECTS) Makefile $(LDSCRIPT)
 	$(CC) $(BSOBJECTS) $(BSLDFLAGS) -o $@
 	$(SZ) $@
 
-$(BUILD_DIR)/$(TARGET).elf: $(OBJECTS) Makefile
+$(BUILD_DIR)/$(TARGET).elf: $(OBJECTS) Makefile $(LDSCRIPT)
 	$(CC) $(OBJECTS) $(LDFLAGS) -Wl,--section-start,.isr_vector=0x8004000 -o $@
 	$(SZ) $@
 
@@ -215,16 +227,17 @@ $(BUILD_DIR)/%.hex: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
 $(BUILD_DIR)/%.bin: $(BUILD_DIR)/%.elf | $(BUILD_DIR)
 	$(BIN) $< $@
 
-$(BUILD_DIR)/$(TARGET).bin.signed: $(BUILD_DIR)/$(TARGET).bin
-	SETLEN=1 ./scripts/sign.py $(BUILD_DIR)/$(TARGET).bin $(BUILD_DIR)/$(TARGET).bin.signed ./Core/Src/certs/debug
+$(BUILD_DIR)/$(TARGET).bin.signed: export SETLEN = 1
+$(BUILD_DIR)/$(TARGET).bin.signed: $(BUILD_DIR)/$(TARGET).bin scripts/sign.py Core/Src/certs/debug
+	$(PYTHON) ./scripts/sign.py $< $@ ./Core/Src/certs/debug
 
 $(BUILD_DIR):
-	mkdir $@
+	$(PYTHON) -c "from pathlib import Path; Path('$@').mkdir(parents=True, exist_ok=True)"
 
-flash:
+flash: $(BUILD_DIR)/$(TARGET).bin.signed
 	st-flash write $(BUILD_DIR)/CanFilter.bin.signed 0x8004000
 
-flash-bootloader:
+flash-bootloader: $(BUILD_DIR)/$(BSTARGET).bin
 	st-flash write $(BUILD_DIR)/BootStub.bin 0x8000000
 
 #######################################

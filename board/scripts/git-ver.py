@@ -4,8 +4,9 @@ import subprocess
 import sys
 import os
 
-ver = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"]).strip()
-ver = ver.decode()
+# The diagnostic field always occupies four bytes, even when Git needs a
+# longer abbreviation to disambiguate a revision.
+ver = subprocess.check_output(["git", "rev-parse", "HEAD"]).decode()[:8]
 s = "const uint8_t gitversion[] = " + "{" +  f"0x{ver[:2]}, 0x{ver[2:4]}, 0x{ver[4:6]}, 0x{ver[6:]}" + "};"
 
 fn = sys.argv[1]
