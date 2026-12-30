@@ -9,7 +9,7 @@ Work on `development`. The reference commit on `master` is `5a19bfb`. The target
 | 1. Firmware reliability | Watchdog, reset causes, settings bounds and persistence, actual passthrough, ACC command age, pre-collision preservation, initial regression tests | Phase 1 reference at `873eeaf`. Phase 2 supersedes its single-page storage. |
 | 2. Architecture | Separate CAN queues, diagnostics, transport and maintenance. Implement two-page settings, migration and update bounds. | [Implemented and host-tested](phase2.md). Physical validation is pending. |
 | 3. Automated validation | Add capture replay, long-running queue saturation, interrupt scheduling and fault injection. Compare against known-good factory captures and supported controller versions. | [Host tests and synthetic replay implemented](phase3.md). Known-good factory captures and controller comparisons are pending. |
-| 4. System validation | Measure watchdog recovery, flash timing and end-to-end CAN behavior on the existing STM32F105. | [Bench record](bench.md) pending. |
+| 4. System validation | Measure watchdog recovery, flash timing and end-to-end CAN behavior on the existing STM32F105. | In progress. [Equipment and first session](bench.md), [test procedures](phase4.md) and [blank run sheet](bench-run-template.md) prepared. Physical tests pending. |
 
 For each phase record modified files, behavior changes, test and build results, unresolved risks and remaining bench checks. Keep measured results separate from calculations and host simulations.
 
@@ -27,6 +27,12 @@ python tests/check_images.py board/build/phase3-fixes-release board/build/phase3
 Keep build directories separate. The normal Makefile defaults are `board/build` for release and `board/build/debug` for debug. The commands above preserve any older outputs already in the default directory. The legacy Python flasher still looks in the default release directory. Do not mistake an older binary there for a new test build.
 
 Both configurations retain the project's existing development signing setup. “Release” selects the firmware build options, including the independent watchdog. It provides no production signing assurance. The image check examines container contents, symbol addresses, sizes and watchdog linkage. Actual bootstub acceptance remains a bench test.
+
+## Phase 4 preparation
+
+The plan covers the firmware at `67ee912`. Record the exact commit and image hashes used for each build. The README flags conflicting power instructions in the legacy diagram. This phase has made no changes to firmware, signing, configuration, target MCU or bootstub. Hardware timing markers, a verified board pinout, a suitable bench fixture and independent traces are still required. Keep completed records, scope files, flash backups and captures outside Git.
+
+The host suite and both [synthetic comparisons](phase3.md#replay-a-capture-offline) passed again during preparation. Fresh release and debug builds passed the image checks with a 9,540-byte bootstub and signed applications of 19,324 and 19,240 bytes respectively. These are build and simulation results only. No physical case has been run.
 
 ## Phase 3 results
 

@@ -4,7 +4,7 @@ This development branch targets the existing STM32F105 Toyota TSS-P radar gatewa
 
 **Bench development only.** Neither the new behavior nor compatibility with any vehicle or external controller has been established. The original targets were selected Camry and C-HR models without a separate DSU. The original author reported braking limitations on LE/SE vehicles.
 
-See the [development roadmap and test results](docs/development.md) for build instructions, tests, changes to the CAN interface and remaining checks. The [Phase 3 replay guide](docs/phase3.md) includes offline examples for candump and CSV captures. The [bench record](docs/bench.md) is reserved for physical measurements.
+See the [development roadmap and test results](docs/development.md) for build instructions and interface changes. The [Phase 3 replay guide](docs/phase3.md) includes offline examples. Start [Phase 4 bench testing](docs/bench.md) with the equipment list, power checks and first forwarding test. Physical results are pending.
 
 ![Radar Interceptor](https://github.com/Smartype/canfilter/blob/master/board/resources/radar-interceptor.jpg?raw=true)
 
@@ -21,9 +21,10 @@ See the [development roadmap and test results](docs/development.md) for build in
 The first persistent save begins migration to two mirrored pages. Loading settings alone does not migrate them. Even an unconfirmed save can leave a valid new copy. **Older firmware cannot safely interpret the new format.** Preserve a separate legacy backup if rollback is needed. A full-chip erase destroys both copies. See [storage layout, recovery and update compatibility](docs/phase2.md).
 
 ## Wiring
-Please check pictures in board/resources. The radar has 2 can buses, CAN2 (not the bus between radar and camera) is what we are going to intercept.
-The CAN1 on filter board should be connected to CAN gateway(the car), CAN2 to be connected to radar CAN2.
-Double check the wiring, especially GND and 12V pins, or you will fry your radar!
+
+**Do not use `board/resources/wiring.jpg` to connect power.** Its drawing and written splice instructions disagree about supply and ground. Verify the exact board revision, connector orientation, rated input, ground and polarity independently before energizing it. The legacy photos show more than one board.
+
+On the isolated bench, CAN1 represents the vehicle gateway and CAN2 represents the radar's gateway-facing port. The separate radar-to-camera link is outside this setup. Use separate CAN peers with the vehicle, radar and driver assistance devices disconnected. Follow the [bench setup](docs/bench.md) before attempting any programming.
 
 
 ## Flashing
