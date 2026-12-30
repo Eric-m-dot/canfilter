@@ -53,12 +53,12 @@ HAL_StatusTypeDef HAL_FLASHEx_Erase(FLASH_EraseInitTypeDef *request, uint32_t *e
   return HAL_OK;
 }
 
-static void restart(void)
+static void restart(uint8_t boots)
 {
   FLASH->CR = FLASH_CR_LOCK;
   uint16_t initial = 0x64;
   ConfigResult loaded = configuration_load(&initial);
-  operation_start(&op, initial, loaded, 1);
+  operation_start(&op, initial, loaded, boots);
   permit = true;
   fail_erase = false;
 }
@@ -74,11 +74,68 @@ static void checkpoint(uint32_t now)
   maintenance_finish(&op, result);
 }
 
+static void check_fault_rejection(uint16_t saved)
+{
+  for (uint8_t persist = 0; persist <= 1; ++persist) {
+    operation_request(&op, saved ^ F_FORCE_PASSTHRU, persist, 3100);
+    assert(op.result == SAVE_DENIED && op.mode == STATE_FAULT);
+    assert(!maintenance_begin(&op, 3110, true, true));
+    assert(op.features == saved && !configuration_write_permitted());
+  }
+}
+
+static void test_fatal_results(void)
+{
+  const ConfigResult errors[] = {CONFIG_LOCK_ERROR, CONFIG_LAYOUT_ERROR, CONFIG_CORRUPT};
+  const uint16_t modes[] = {0x64, F_FORCE_PASSTHRU};
+  for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+    for (unsigned j = 0; j < sizeof(modes) / sizeof(modes[0]); ++j) {
+      operation_start(&op, modes[j], CONFIG_OK, 1);
+      operation_request(&op, modes[j] ^ F_FORCE_PASSTHRU, 1, 3000);
+      assert(maintenance_begin(&op, 3010, true, true));
+      maintenance_finish(&op, errors[i]);
+      assert(op.result == errors[i] && op.mode == STATE_FAULT);
+      check_fault_rejection(modes[j]);
+    }
+  }
+}
+
+static void test_reset_persistence(void)
+{
+  /* Model the bootstub count, retaining only the mock flash across boots.
+   * The first watchdog reset interrupts a save between the two copies. */
+  memset(memory, 0xFF, sizeof(memory));
+  restart(1);
+  operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
+  checkpoint(3010);
+  assert(op.result == SAVE_PENDING && op.mode == STATE_MAINTENANCE);
+  restart(2);
+  assert(op.loaded == CONFIG_RECOVERED && op.features == F_FORCE_PASSTHRU);
+  assert(op.result == SAVE_NONE && op.mode == STATE_PASSTHROUGH);
+  operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
+  checkpoint(3010);
+  assert(op.result == CONFIG_OK);
+
+  unsigned writes = programs, cleared = erases;
+  for (uint8_t boots = 3; boots <= CRASH_THRS_PASSTHRU; ++boots) {
+    operation_request(&op, 0, 0, 3100);
+    assert(op.mode == STATE_NORMAL && op.result == SAVE_TEMPORARY);
+    restart(boots);
+    assert(op.loaded == CONFIG_OK && op.features == F_FORCE_PASSTHRU);
+    assert(op.mode == (boots < CRASH_THRS_PASSTHRU ? STATE_PASSTHROUGH : STATE_FAULT));
+    assert(op.result == SAVE_NONE && op.steps == 0);
+  }
+  check_fault_rejection(F_FORCE_PASSTHRU);
+  restart(1);  /* Cold boot clears the simulated crash count. */
+  assert(op.loaded == CONFIG_OK && op.features == F_FORCE_PASSTHRU);
+  assert(op.mode == STATE_PASSTHROUGH && programs == writes && erases == cleared);
+}
+
 int main(void)
 {
   memset(memory, 0xFF, sizeof(memory));
   memory[1024] = 0x64; /* Legacy B */
-  restart();
+  restart(1);
   operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
   assert(!programs && !erases && op.mode == STATE_NORMAL);
   checkpoint(3010);
@@ -91,14 +148,14 @@ int main(void)
   checkpoint(3030);
   assert(op.result == CONFIG_ERASE_ERROR && op.mode == STATE_NORMAL);
   assert(memory[1024] == 0x64);
-  restart();
+  restart(1);
   assert(op.loaded == CONFIG_RECOVERED && op.mode == STATE_PASSTHROUGH);
   operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
   checkpoint(3010);
   assert(op.mode == STATE_MAINTENANCE && memory[1024] == UINT16_MAX);
   checkpoint(3020);
   assert(op.result == CONFIG_OK && op.mode == STATE_PASSTHROUGH);
-  restart();
+  restart(1);
   assert(op.loaded == CONFIG_OK && op.mode == STATE_PASSTHROUGH);
 
   operation_request(&op, 0x64, 1, 3000);
@@ -106,7 +163,7 @@ int main(void)
   op.traffic_seen = true;
   assert(!maintenance_begin(&op, 3020, true, true));
   assert(op.mode == STATE_PASSTHROUGH && op.result == SAVE_DENIED);
-  restart();
+  restart(1);
   assert(op.loaded == CONFIG_RECOVERED && op.features == 0x64);
   operation_request(&op, 0x64, 1, 3000);
   checkpoint(3010);
@@ -132,13 +189,15 @@ int main(void)
   maintenance_finish(&op, CONFIG_OK);
   assert(!maintenance_begin(&op, 5520, true, true));
   assert(op.mode == STATE_FAULT && op.features == 0x64);
-  restart();
+  restart(1);
   operation_request(&op, 0, 1, 3000);
   for (unsigned i = 0; i < MAINTENANCE_MAX_STEPS; ++i) {
     assert(maintenance_begin(&op, 3010 + 10 * i, true, true));
     maintenance_finish(&op, CONFIG_PENDING);
   }
   assert(op.result == CONFIG_VERIFY_ERROR && op.mode == STATE_NORMAL);
-  puts("Maintenance: staged migration, rejection, interruption and mirror repair passed");
+  test_fatal_results();
+  test_reset_persistence();
+  puts("Maintenance: migration, rejection, fatal errors, mirror repair and reset persistence passed");
   return 0;
 }

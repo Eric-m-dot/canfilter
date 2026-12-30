@@ -4,7 +4,7 @@ This development branch targets the existing STM32F105 Toyota TSS-P radar gatewa
 
 **Bench development only.** Neither the new behavior nor compatibility with any vehicle or external controller has been established. The original targets were selected Camry and C-HR models without a separate DSU. The original author reported braking limitations on LE/SE vehicles.
 
-See the [development roadmap and test results](docs/development.md) for build instructions, tests, changes to the CAN interface and remaining checks. The [bench record](docs/bench.md) is reserved for physical measurements.
+See the [development roadmap and test results](docs/development.md) for build instructions, tests, changes to the CAN interface and remaining checks. The [Phase 3 replay guide](docs/phase3.md) includes offline examples for candump and CSV captures. The [bench record](docs/bench.md) is reserved for physical measurements.
 
 ![Radar Interceptor](https://github.com/Smartype/canfilter/blob/master/board/resources/radar-interceptor.jpg?raw=true)
 
@@ -14,7 +14,7 @@ See the [development roadmap and test results](docs/development.md) for build in
 - Software passthrough, fault handling and on-demand diagnostics. Local management and diagnostic requests remain reserved.
 - Conditional ACC processing with age checks for external requests and vehicle inputs. Factory pre-collision frames pass through unchanged by the filtering logic.
 - Persistent configuration on an isolated bench only. Read the [Phase 2 save conditions](docs/phase2.md#maintenance-and-recovery) before using the configuration utility.
-- Existing signed container format with additional bounds checks in the Phase 2 bootstub. The original installation notes below describe the hardware and tooling. No hardware installation or upgrade was tested during either phase.
+- Existing signed container format with additional bounds checks in the Phase 2 bootstub. The original installation notes below describe the hardware and tooling. No hardware installation or upgrade was tested during development.
 
 ## Phase 2 settings compatibility
 

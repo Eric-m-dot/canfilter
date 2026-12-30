@@ -24,10 +24,10 @@ bool watchdog_service_due(Watchdog *wd, const WatchdogSample *s)
   /* Require a new TIM6 interrupt since the previous reload. Bus silence is
      normal. Pending traffic with no RX or TX progress is different. */
   uint8_t blocked = 0;
-  if (wd->heartbeat == s->heartbeat) {
-    if (s->now - wd->last_feed >= WD_PROGRESS_MS) {
-      blocked |= WD_NO_TIMER;
-    }
+  /* A pending heartbeat can age out while another fault prevents reloads
+     or while the main loop is delayed. Measure from the interrupt itself. */
+  if (s->now - s->last_timer_ms >= WD_PROGRESS_MS) {
+    blocked |= WD_NO_TIMER;
   }
   if (!s->can_ready) {
     blocked |= WD_CAN_DOWN;

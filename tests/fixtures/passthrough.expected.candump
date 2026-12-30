@@ -1,0 +1,6 @@
+# Hand-specified synthetic passthrough output. No periodic status.
+(1.000001) can0 343#00008000000000CE
+(1.000001) can1 00000343#
+(1.000002) can1 7FF#R8
+(1.000123) can0 1FFFFFFF#R3
+(2.000004) can0 000#1A0D0A

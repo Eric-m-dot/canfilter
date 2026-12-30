@@ -8,7 +8,7 @@ Work on `development`. The reference commit on `master` is `5a19bfb`. The target
 | --- | --- | --- |
 | 1. Firmware reliability | Watchdog, reset causes, settings bounds and persistence, actual passthrough, ACC command age, pre-collision preservation, initial regression tests | Phase 1 reference at `873eeaf`. Phase 2 supersedes its single-page storage. |
 | 2. Architecture | Separate CAN queues, diagnostics, transport and maintenance. Implement two-page settings, migration and update bounds. | [Implemented and host-tested](phase2.md). Physical validation is pending. |
-| 3. Automated validation | Add capture replay, long-running queue saturation, interrupt scheduling and fault injection. Compare against known-good factory captures and supported controller versions. | Host tests already exercise the individual modules and actual application callbacks. No physical timing conclusions follow from those tests. |
+| 3. Automated validation | Add capture replay, long-running queue saturation, interrupt scheduling and fault injection. Compare against known-good factory captures and supported controller versions. | [Host tests and synthetic replay implemented](phase3.md). Known-good factory captures and controller comparisons are pending. |
 | 4. System validation | Measure watchdog recovery, flash timing and end-to-end CAN behavior on the existing STM32F105. | [Bench record](bench.md) pending. |
 
 For each phase record modified files, behavior changes, test and build results, unresolved risks and remaining bench checks. Keep measured results separate from calculations and host simulations.
@@ -19,16 +19,20 @@ Run from the repository root with Python 3, a C11 compiler, GNU Make, Arm GNU to
 
 ```sh
 python tests/run.py
-make -C board -j4 BUILD_DIR=build/phase2-release
-make -C board -j4 DEBUG=1 BUILD_DIR=build/phase2-debug
-python tests/check_images.py board/build/phase2-release board/build/phase2-debug
+make -C board -j4 BUILD_DIR=build/phase3-release
+make -C board -j4 DEBUG=1 BUILD_DIR=build/phase3-debug
+python tests/check_images.py board/build/phase3-release board/build/phase3-debug
 ```
 
 Keep build directories separate. The normal Makefile defaults are `board/build` for release and `board/build/debug` for debug. The commands above preserve any older outputs already in the default directory. The legacy Python flasher still looks in the default release directory. Do not mistake an older binary there for a new test build.
 
 Both configurations retain the project's existing development signing setup. “Release” selects the firmware build options, including the independent watchdog. It provides no production signing assurance. The image check examines container contents, symbol addresses, sizes and watchdog linkage. Actual bootstub acceptance remains a bench test.
 
-## Phase 2 results
+## Phase 3 results
+
+The [Phase 3 report](phase3.md) covers offline CAN replay, queue stress, reset persistence and fault injection. A combined CAN and timer fault exposed a stale heartbeat that could allow one extra watchdog reload. Both firmware builds and host suites passed after the correction.
+
+## Phase 2 results (historical)
 
 See the [Phase 2 report](phase2.md) for image sizes, test coverage and upgrade restrictions. The reproduction commands above use the current branch.
 
@@ -59,7 +63,7 @@ The IWDG uses the LSI. The theoretical period is `(reload + 1) × divider / LSI 
 | 40 kHz | 18.0032 s | 100.00 ms |
 | 30 kHz | 24.0043 s | 133.33 ms |
 
-The 100 ms value is provisional. The application services both CAN queues and requests a 5 ms delay per loop. Reload requires SysTick progress and a new 10 ms TIM6 heartbeat, both controllers listening and outside bus-off, no flash busy flag, and progress on each nonempty RX FIFO and TX path. A pending path with no progress for 40 ms blocks further reloads. The other bus cannot hide that stall. A watchdog reset can therefore take the stall detection interval plus the remaining watchdog period. Tests model delayed service and busy queues. Maximum real interrupt latency remains unknown.
+The 100 ms value is provisional. The application services both CAN queues and requests a 5 ms delay per loop. Reload requires SysTick progress and a new 10 ms TIM6 heartbeat, both controllers listening and outside bus-off, no flash busy flag, and progress on each nonempty RX FIFO and TX path. A TIM6 heartbeat expires 40 ms after the callback, even if another fault prevented the main loop from using it. A pending path with no progress for 40 ms blocks further reloads. The other bus cannot hide that stall. A watchdog reset can therefore take the stall detection interval plus the remaining watchdog period. Tests model delayed service and busy queues. Maximum real interrupt latency remains unknown.
 
 Silence alone no longer triggers the old 120-second jump to the loader. An empty FIFO cannot distinguish an idle network from a disconnected wire. A controller may also be losing frames while counters still advance. Monitor error and overflow counts separately. Health checks do not prove end-to-end delivery. The existing bootstub counts starts in retained RAM. At 10 starts the app enters fault passthrough. At 20 the bootstub enters its loader. A healthy nonfault application clears the streak after two minutes. The count includes starts unrelated to watchdog expiry.
 

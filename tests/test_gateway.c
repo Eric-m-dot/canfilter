@@ -225,18 +225,18 @@ int main(void)
   test_acc_forwarding();
   test_diagnostics();
 #ifndef DEBUG
-  assert(refreshes > 0);
+  assert(hiwdg.refreshes > 0);
 #else
-  assert(refreshes == 0);
+  assert(hiwdg.refreshes == 0);
 #endif
-  uint32_t before = refreshes;
+  uint32_t before = hiwdg.refreshes;
   a.ESR = CAN_ESR_BOFF;
   checkpoint();
-  assert(watchdog.blocked == WD_CAN_DOWN && before == refreshes);
+  assert(watchdog.blocked == WD_CAN_DOWN && before == hiwdg.refreshes);
   a.ESR = 0;
   flash.SR = FLASH_SR_BSY;
   checkpoint();
-  assert(watchdog.blocked == WD_FLASH_BUSY && before == refreshes);
+  assert(watchdog.blocked == WD_FLASH_BUSY && before == hiwdg.refreshes);
   puts("Gateway: maintenance, forwarding, diagnostics and watchdog callbacks passed");
   return 0;
 }

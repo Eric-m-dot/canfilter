@@ -22,6 +22,7 @@ typedef struct {
 typedef struct {
   uint32_t now;
   uint32_t heartbeat;
+  uint32_t last_timer_ms;
   CanProgress io[4];
   bool can_ready;
   bool flash_busy;

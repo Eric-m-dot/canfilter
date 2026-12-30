@@ -1,0 +1,16 @@
+# Synthetic ingress only. Speed, cruise, lockout and both idle PCS frames.
+(12.000001) can0 0B4#0000000000138800
+(12.000001) can0 1D2#0000000000000000
+(12.000001) can0 1D3#0000000000000000
+(12.000301) can1 283#0000000000008C
+(12.000601) can1 344#0000010000000050
+# Valid ACC, invalid checksum, then a truncated frame.
+(12.030001) can1 343#00008000000000CE
+(12.060001) can1 343#00008000000000CD
+(12.090001) can1 343#000080
+# Non-idle PCS has the same checksum as the idle frame. Return to idle
+# before another ACC frame so the inhibit timer alone prevents a rewrite.
+(12.100001) can1 283#01FF000000008C
+(12.110001) can1 283#0000000000008C
+(12.190001) can1 343#00008000000000CE
+(12.200001) can0 123#0D0A1A

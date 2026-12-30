@@ -10,6 +10,7 @@ static void simulate_loop(uint32_t hz, uint32_t delay_ms)
   for (unsigned i = 0; i < 1000; ++i) {
     sample.now += delay_ms;
     sample.heartbeat = sample.now / 10U;
+    sample.last_timer_ms = sample.heartbeat * 10U;
     for (unsigned j = 0; j < 4; ++j) {
       sample.io[j].pending = true;
       sample.io[j].completed += 40;
@@ -42,11 +43,12 @@ int main(void)
   for (unsigned bus = 0; bus < 4; ++bus) {
     Watchdog wd;
     watchdog_start(&wd, UINT32_MAX - 19U);
-    WatchdogSample s = {.can_ready = true, .heartbeat = 1, .now = 19U};
+    WatchdogSample s = {.can_ready = true, .heartbeat = 1, .now = 19U, .last_timer_ms = 19U};
     s.io[bus].pending = true;
     assert(watchdog_service_due(&wd,&s));
     s.now++;
     s.heartbeat++;
+    s.last_timer_ms = s.now;
     assert(!watchdog_service_due(&wd,&s) && wd.blocked == WD_STALLED);
     s.io[bus].completed++;
     assert(watchdog_service_due(&wd,&s));
@@ -54,6 +56,7 @@ int main(void)
     s.io[bus].pending = false;
     assert(!watchdog_service_due(&wd,&s) && wd.blocked == WD_NO_TIMER);
     s.heartbeat++;
+    s.last_timer_ms = s.now;
     s.flash_busy = true;
     assert(!watchdog_service_due(&wd,&s) && wd.blocked == WD_FLASH_BUSY);
     s.flash_busy = false;

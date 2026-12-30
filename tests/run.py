@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BOARD = ROOT / 'board'
 CORE = BOARD / 'Core'
 TESTS = ROOT / 'tests'
+GATEWAY = ['watchdog', 'operating_state', 'maintenance', 'control', 'isotp', 'can_queue', 'diagnostics']
 CASES = {
     'watchdog': ['watchdog'],
     'configuration': ['configuration'],
@@ -17,7 +18,9 @@ CASES = {
     'flash_layout': [],
     'maintenance': ['configuration', 'maintenance', 'operating_state'],
     'transport': ['isotp', 'can_queue', 'diagnostics'],
-    'gateway': ['watchdog', 'operating_state', 'maintenance', 'control', 'isotp', 'can_queue', 'diagnostics'],
+    'gateway': GATEWAY,
+    'saturation': GATEWAY,
+    'faults': GATEWAY,
 }
 
 
@@ -41,27 +44,36 @@ def compiler():
     return 'cl'
 
 
+def build(cc, directory, name, modules, debug):
+    """Build one native executable, never targeting the physical CAN buses."""
+    msvc = Path(cc).stem.lower() == 'cl'
+    exe = Path(directory) / (name + ('.exe' if os.name == 'nt' else ''))
+    flags = (['/nologo', '/std:c11', '/W4', '/WX', '/Od' if debug else '/O2',
+              f'/Fe:{exe}'] if msvc else
+             ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O0' if debug else '-O2',
+              '-o', str(exe)])
+    if debug:
+        flags.append('-DDEBUG=1')
+    if 'configuration' in modules:
+        flags.append('-DCONFIGURATION_HOST_TEST')
+    sources = [CORE / 'Src' / (module + '.c') for module in modules]
+    subprocess.run([cc, *flags, f'-I{CORE / "Inc"}', f'-I{TESTS / "mocks"}',
+                    *sources, TESTS / f'{name}.c'], cwd=directory, check=True)
+    return exe
+
+
 def run():
     cc = compiler()
-    msvc = Path(cc).stem.lower() == 'cl'
     with tempfile.TemporaryDirectory(prefix="canfilter-") as tmp:
         for debug in (False, True):
             print('Host debug' if debug else 'Host release', flush=True)
             for name, modules in CASES.items():
-                exe = Path(tmp) / (name + ('.exe' if os.name == 'nt' else ''))
-                flags = (['/nologo', '/std:c11', '/W4', '/WX', '/Od' if debug else '/O2',
-                          f'/Fe:{exe}'] if msvc else
-                         ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O0' if debug else '-O2',
-                          '-o', str(exe)])
-                if debug:
-                    flags.append('-DDEBUG=1')
-                if 'configuration' in modules:
-                    flags.append('-DCONFIGURATION_HOST_TEST')
-                sources = [CORE / 'Src' / (module + '.c') for module in modules]
-                subprocess.run([cc, *flags, f'-I{CORE / "Inc"}', f'-I{TESTS / "mocks"}',
-                                *sources, TESTS / f'test_{name}.c'], cwd=tmp, check=True)
+                exe = build(cc, tmp, 'test_' + name, modules, debug)
                 subprocess.run([exe], cwd=tmp, check=True)
-    subprocess.run([sys.executable, TESTS / 'test_tools.py'], check=True)
+            exe = build(cc, tmp, 'replay_gateway', GATEWAY, debug)
+            subprocess.run([sys.executable, TESTS / 'test_replay.py', exe], cwd=tmp, check=True)
+    for test in ['test_capture.py', 'test_tools.py']:
+        subprocess.run([sys.executable, TESTS / test], check=True)
 
 
 if __name__ == '__main__':

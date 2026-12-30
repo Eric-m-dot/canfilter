@@ -48,7 +48,7 @@
 #define DEFAULT_FEATURES (F_ACC_SPEED_LOCKOUT | F_MIRROR_ACC_MSG | F_SET_DISTANCE_REQ)
 static volatile Operation operation;
 static Watchdog watchdog;
-static volatile uint32_t timer_heartbeat, rx_done[2], tx_done[2];
+static volatile uint32_t timer_heartbeat, last_timer_ms, rx_done[2], tx_done[2];
 static uint8_t boot_flags, boot_count;
 
 // 10 msg
@@ -402,7 +402,8 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   ENTER_CRITICAL();
 
   timer_heartbeat++;
-  if (HAL_GetTick() >= BENCH_END_MS)
+  last_timer_ms = HAL_GetTick();
+  if (last_timer_ms >= BENCH_END_MS)
   {
     operation.traffic_seen = true;  // Keep bench window closed across tick wrap.
   }
@@ -498,7 +499,8 @@ void HAL_CAN_ErrorCallback(CAN_HandleTypeDef *hcan)
 static WatchdogSample sample_health(void)
 {
   WatchdogSample sample = {
-    .now = HAL_GetTick(), .heartbeat = timer_heartbeat, .can_ready = true,
+    .now = HAL_GetTick(), .heartbeat = timer_heartbeat, .last_timer_ms = last_timer_ms,
+    .can_ready = true,
     .flash_busy = (FLASH->SR & FLASH_SR_BSY) != 0U
   };
   for (unsigned bus = 0; bus < 2; ++bus) {
@@ -1012,7 +1014,8 @@ int main(void)
     Error_Handler();
   }
 
-  watchdog_start(&watchdog, HAL_GetTick());
+  last_timer_ms = HAL_GetTick();
+  watchdog_start(&watchdog, last_timer_ms);
   enable_interrupts();
 
   /* Infinite loop */
