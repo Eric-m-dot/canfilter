@@ -10,6 +10,7 @@ Work on `development`. The reference commit on `master` is `5a19bfb`. The target
 | 2. Architecture | Separate CAN queues, diagnostics, transport and maintenance. Implement two-page settings, migration and update bounds. | [Implemented and host-tested](phase2.md). Physical validation is pending. |
 | 3. Automated validation | Add capture replay, long-running queue saturation, interrupt scheduling and fault injection. Compare against known-good factory captures and supported controller versions. | [Host tests and synthetic replay implemented](phase3.md). Known-good factory captures and controller comparisons are pending. |
 | 4. System validation | Measure watchdog recovery, flash timing and end-to-end CAN behavior on the existing STM32F105. | In progress. [Equipment and first session](bench.md), [test procedures](phase4.md) and [blank run sheet](bench-run-template.md) prepared. Physical tests pending. |
+| 5. Optional custom PCB | Preserve the STM32F105RCT6 and evaluate passive two-port bypass with independent fault supervision. | [Feasibility and subphases](phase5.md) started. [Contact model and test matrix](phase5-validation.md) available. No PCB built or qualified. |
 
 For each phase record modified files, behavior changes, test and build results, unresolved risks and remaining bench checks. Keep measured results separate from calculations and host simulations.
 
@@ -27,6 +28,10 @@ python tests/check_images.py board/build/phase3-fixes-release board/build/phase3
 Keep build directories separate. The normal Makefile defaults are `board/build` for release and `board/build/debug` for debug. The commands above preserve any older outputs already in the default directory. The legacy Python flasher still looks in the default release directory. Do not mistake an older binary there for a new test build.
 
 Both configurations retain the project's existing development signing setup. “Release” selects the firmware build options, including the independent watchdog. It provides no production signing assurance. The image check examines container contents, symbol addresses, sizes and watchdog linkage. Actual bootstub acceptance remains a bench test.
+
+## Optional Phase 5 feasibility
+
+The [custom board study](phase5.md) is separate from Phase 4. Run `python -B tests/test_phase5_bypass.py -v` for six offline connectivity checks. The model enumerates 256 ideal contact combinations and demonstrates how one abnormal pole can lose continuity or leave a filter branch attached. The results are independent of CAN hardware and do not measure reliability. The proposed supervision, firmware variant and PCB are future work. The current target, production code, build and default regression runner are unchanged.
 
 ## Phase 4 preparation
 
