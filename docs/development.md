@@ -31,7 +31,7 @@ Both configurations retain the project's existing development signing setup. “
 
 ## Optional Phase 5 feasibility
 
-The [custom board study](phase5.md) is separate from Phase 4. Run `python -B tests/test_phase5_bypass.py -v` for six offline connectivity checks. The model enumerates 256 ideal contact combinations and demonstrates how one abnormal pole can lose continuity or leave a filter branch attached. The results are independent of CAN hardware and do not measure reliability. The proposed supervision, firmware variant and PCB are future work. The current target, production code, build and default regression runner are unchanged.
+The [custom board study](phase5.md) is separate from Phase 4. The [switching study](phase5-switching.md) compares the mechanical reference with semiconductor paths under [13 reliability requirements](phase5.md#reliability-requirements). Run `python -B -m unittest discover -s tests -p "test_phase5*.py" -v` for 16 optional offline checks covering 256 relay combinations, 64 semiconductor switch combinations, transfer ordering and the proposed supervision policy. The results are independent of CAN hardware and do not measure reliability. The proposed supervision, firmware variant and PCB are future work. The current target, production code, build and default regression runner are unchanged.
 
 ## Phase 4 preparation
 

@@ -6,7 +6,7 @@ This development branch targets the existing STM32F105 Toyota TSS-P radar gatewa
 
 See the [development roadmap and test results](docs/development.md) for build instructions and interface changes. The [Phase 3 replay guide](docs/phase3.md) includes offline examples. Start [Phase 4 bench testing](docs/bench.md) with the equipment list, power checks and first forwarding test. Physical results are pending.
 
-[Optional Phase 5](docs/phase5.md) evaluates a separate custom STM32F105 board that would reconnect the two external CAN wires and disconnect both filter ports on loss of power or a detected fault. The [contact model and validation plan](docs/phase5-validation.md) document failure cases. The existing board has no such verified hardware bypass.
+[Optional Phase 5](docs/phase5.md) evaluates a separate custom STM32F105 board that would reconnect the two external CAN wires and disconnect both filter ports on loss of power or a detected fault. Review the [switching alternatives](docs/phase5-switching.md), [13 reliability requirements](docs/phase5.md#reliability-requirements) and [validation plan](docs/phase5-validation.md). The existing board has no such verified hardware bypass.
 
 ![Radar Interceptor](https://github.com/Smartype/canfilter/blob/master/board/resources/radar-interceptor.jpg?raw=true)
 
