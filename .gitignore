@@ -24,6 +24,12 @@ qcamera*.ts
 *.candump
 *.csv
 
+# Extra protection against accidentally copying a private bench run into Git.
+CANFilter-Private/
+bench/runs/
+**/*T*Z-????????/result.json
+**/*T*Z-????????/index.html
+
 # Only these hand-written, synthetic replay examples belong in Git.
 !/tests/fixtures/normal.candump
 !/tests/fixtures/normal.expected.candump

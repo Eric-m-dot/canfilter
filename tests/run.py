@@ -72,7 +72,7 @@ def run():
                 subprocess.run([exe], cwd=tmp, check=True)
             exe = build(cc, tmp, 'replay_gateway', GATEWAY, debug)
             subprocess.run([sys.executable, TESTS / 'test_replay.py', exe], cwd=tmp, check=True)
-    for test in ['test_capture.py', 'test_tools.py']:
+    for test in ['test_capture.py', 'test_tools.py', 'test_bench.py']:
         subprocess.run([sys.executable, TESTS / test], check=True)
 
 

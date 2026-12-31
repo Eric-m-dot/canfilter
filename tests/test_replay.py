@@ -1,13 +1,19 @@
 """End-to-end replay checks against a freshly built native gateway."""
 from contextlib import redirect_stderr, redirect_stdout
+import csv
 import io
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
 
 from capture import read_capture
 import replay
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench import app
+from bench.protocol import REQUEST, RESPONSE, STATUS, query, snapshot
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
@@ -49,6 +55,46 @@ class ReplayTests(unittest.TestCase):
         summary = self.cli(FIXTURES / 'normal.candump', '--expect', expected, '--output', out)
         self.assertIn('12 received, 15 submitted', summary)
         self.assertEqual(list(read_capture(expected)), list(read_capture(out)))
+
+    def test_bench_plan_against_native_firmware(self):
+        # Replay only the app's synthetic submissions. All replies and status
+        # below come from the compiled gateway, independently of the Python model.
+        report, result = app.run(app.Config(), output=self.root)
+        self.assertEqual(result["verdict"], "PASS")
+        records = bytearray()
+        expected = []
+        with report.with_name("frames.csv").open(newline="") as trace:
+            for row in csv.DictReader(trace):
+                if row["event"] != "submit":
+                    continue
+                bus = int(row["port"] == "B")
+                identifier, data = int(row["can_id"], 16), bytes.fromhex(row["data_hex"])
+                records.extend(replay.RECORD.pack(int(row["elapsed_us"]), identifier, bus, 0, 0, 8, data))
+                if identifier != REQUEST:
+                    expected.append((1 - bus, identifier, data))
+        self.assertEqual(len(expected), 400)
+        for mode, code in (("normal", 1), ("passthrough", 2)):
+            with self.subTest(mode=mode):
+                proc = subprocess.run([self.worker, mode, "130000", "100"], cwd=self.root,
+                                      input=records, check=True, stdout=subprocess.PIPE)
+                frames = list(replay.predictions(io.BytesIO(proc.stdout), 0))
+                self.assertTrue(all(f.dlc == 8 and not f.remote and not f.extended for f in frames))
+                self.assertEqual([(f.bus, f.can_id, f.data) for f in frames
+                                  if f.can_id not in (RESPONSE, STATUS)], expected)
+                self.assertEqual(any(f.can_id == STATUS for f in frames), mode == "normal")
+                replies = iter(f.data for f in frames if f.bus == 0 and f.can_id == RESPONSE)
+
+                def read(service):
+                    return query(service, lambda *_: None, replies.__next__)
+
+                for n in (100, 100, 200):
+                    health = read(3)
+                    before = snapshot("before", read(2), health)
+                    after = snapshot("after", read(2), read(3))
+                    self.assertEqual((before["mode"], after["mode"]), (code, code))
+                    self.assertEqual(after["received"] - before["received"], n + 2)
+                    self.assertGreater(after["uptime_ms"], before["uptime_ms"])
+                self.assertIsNone(next(replies, None))
 
     def test_passthrough_across_tick_wrap(self):
         self.cli(FIXTURES / 'passthrough.csv', '--mode', 'passthrough',

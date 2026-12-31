@@ -1,6 +1,8 @@
 # Phase 4 | STM32F105 bench setup
 
-**Status — preparation only. No physical measurements yet.** The first session checks whether the existing STM32F105RCT6 filter can pass numbered frames between two isolated CAN networks. Leave the vehicle, radar, other ECUs and comma device disconnected throughout. Use synthetic traffic. The later [validation procedures](phase4.md) cover measurements and controlled faults. Copy the [blank run sheet](bench-run-template.md) outside Git before recording anything.
+**Status — software available. No physical measurements yet.** The first session checks whether the existing STM32F105RCT6 filter can pass numbered frames between two isolated CAN networks. Leave the vehicle, radar, other ECUs and comma device disconnected throughout. Use synthetic traffic. The later [validation procedures](phase4.md) cover measurements and controlled faults. Copy the [blank run sheet](bench-run-template.md) outside Git before recording anything.
+
+For two CANable PRO V2.0 adapters, use the [Python bench app](bench-app.md) for the numbered traffic in steps 2 and 5. Run its simulation before wiring. Keep the manual power, firmware and instrumentation checks below.
 
 > **Stop before applying power.** The drawing and splice instructions in `board/resources/wiring.jpg` disagree about supply and ground. Neither the correct power pins nor the board operating limits have been verified here. Obtain a pinout and rated input range for the exact PCB revision and check them against the physical board. Treat the [RC board photo](../board/resources/board-rct6.jpg) only as an identification aid. Do not assume a pad marked VBAT is a supply input or a debugger voltage reference.
 
