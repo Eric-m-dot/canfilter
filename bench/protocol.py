@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from struct import unpack_from
 
 BITRATE = 500_000
+STARTUP_SECONDS = 130
 IDS = {"A": 0x123, "B": 0x456}
 OPPOSITE = {"A": "B", "B": "A"}
 REQUEST, RESPONSE, STATUS = 0x2A1, 0x2A9, 0x2A8
@@ -94,8 +95,9 @@ def query(service, send, receive):
 def snapshot(stage, state, health):
     if state[2:4] != health[8:10]:
         raise Interrupted("State and health feature masks disagree.")
-    return dict(stage=stage, revision=state[4:8].hex(), mode=health[3],
-                loaded=health[4], save_result=health[5], blocked=health[7],
+    return dict(stage=stage, revision=state[4:8].hex(), mode=health[3], crash_state=state[1],
+                can1=state[56], can2=state[57],
+                loaded=health[4], save_result=health[5], sequence=health[6], blocked=health[7],
                 starts=health[2], reset_flags=health[1], mask=int.from_bytes(health[8:10], "little"),
                 **{name: unpack_from("<I", state, offset)[0] for name, offset in (
                     ("uptime_ms", 8), ("rx_errors", 28), ("send_errors", 32),

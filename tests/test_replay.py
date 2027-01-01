@@ -13,7 +13,7 @@ import replay
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from bench import app
-from bench.protocol import REQUEST, RESPONSE, STATUS, query, snapshot
+from bench.protocol import FLOW, REQUEST, RESPONSE, STATUS, query, snapshot
 
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
@@ -61,8 +61,10 @@ class ReplayTests(unittest.TestCase):
         # below come from the compiled gateway, independently of the Python model.
         report, result = app.run(app.Config(), output=self.root)
         self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["startup"]["verdict"], "PASS")
         records = bytearray()
         expected = []
+        flow_times = []
         with report.with_name("frames.csv").open(newline="") as trace:
             for row in csv.DictReader(trace):
                 if row["event"] != "submit":
@@ -72,20 +74,47 @@ class ReplayTests(unittest.TestCase):
                 records.extend(replay.RECORD.pack(int(row["elapsed_us"]), identifier, bus, 0, 0, 8, data))
                 if identifier != REQUEST:
                     expected.append((1 - bus, identifier, data))
+                elif data == FLOW:
+                    flow_times.append(int(row["elapsed_us"]))
         self.assertEqual(len(expected), 400)
         for mode, code in (("normal", 1), ("passthrough", 2)):
             with self.subTest(mode=mode):
-                proc = subprocess.run([self.worker, mode, "130000", "100"], cwd=self.root,
+                # Start the gateway at boot, including the 120 s healthy checkpoint.
+                proc = subprocess.run([self.worker, mode, "0", "100"], cwd=self.root,
                                       input=records, check=True, stdout=subprocess.PIPE)
                 frames = list(replay.predictions(io.BytesIO(proc.stdout), 0))
                 self.assertTrue(all(f.dlc == 8 and not f.remote and not f.extended for f in frames))
                 self.assertEqual([(f.bus, f.can_id, f.data) for f in frames
                                   if f.can_id not in (RESPONSE, STATUS)], expected)
                 self.assertEqual(any(f.can_id == STATUS for f in frames), mode == "normal")
+                # Simulated flow control must never precede the gateway's first reply.
+                first_frames = [f.timestamp_us for f in frames if f.can_id == RESPONSE and f.data[0] == 0x10]
+                self.assertEqual(len(first_frames), len(flow_times))
+                self.assertTrue(all(first <= flow for first, flow in zip(first_frames, flow_times)))
                 replies = iter(f.data for f in frames if f.bus == 0 and f.can_id == RESPONSE)
 
                 def read(service):
                     return query(service, lambda *_: None, replies.__next__)
+
+                startup = []
+                for i in range(14):
+                    health, state = read(3), read(2)
+                    sample = snapshot("startup", state, health)
+                    self.assertEqual((sample["mode"], sample["mask"]),
+                                     (code, 0x64 if code == 1 else 0x10))
+                    self.assertEqual((sample["revision"], sample["starts"], sample["blocked"]),
+                                     ("01020304", 1, 0))
+                    self.assertEqual((sample["can1"], sample["can2"]), (2, 2))
+                    # Health request + flow, then state request at the snapshot.
+                    # No ordinary traffic may precede the final startup sample.
+                    self.assertEqual(sample["received"], 4 * i + 3)
+                    startup.append(sample["uptime_ms"])
+                    # State byte 1 clears at the healthy checkpoint in normal mode.
+                    # Passthrough always reports its own state code.
+                    expected_crash = int(sample["uptime_ms"] < 120000) if mode == "normal" else 2
+                    self.assertEqual(state[1], expected_crash)
+                self.assertTrue(all(a < b for a, b in zip(startup, startup[1:])))
+                self.assertGreaterEqual(startup[-1] - startup[0], 130000)
 
                 for n in (100, 100, 200):
                     health = read(3)

@@ -5,14 +5,21 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 from threading import Event
 from uuid import uuid4
 
 from .engine import Failure, Runner
-from .protocol import BITRATE, SCENARIOS, Interrupted
+from .protocol import BITRATE, SCENARIOS, STARTUP_SECONDS, Interrupted
 from .report import render
 from .simulator import Simulator
 from .usb import channels, discover, open_pair
+
+
+def parse_mask(text):
+    if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,4}", text):
+        raise ValueError("Enter the expected mask in hexadecimal, for example 0x0064.")
+    return int(text, 16)
 
 
 @dataclass(frozen=True)
@@ -23,6 +30,8 @@ class Config:
     b: str = ""
     confirmed: bool = False
     scenario: str = "pass"
+    expected_revision: str = ""
+    expected_mask: int = 0x0064
 
     def __post_init__(self):
         if self.mode == "simulate":
@@ -34,6 +43,11 @@ class Config:
         if self.confirmed is not True:
             raise ValueError("Verify the isolated, disconnected bench before using USB.")
         channels(self.backend, self.a, self.b)
+        if self.mode == "run":
+            if not re.fullmatch(r"[0-9a-fA-F]{8}", self.expected_revision):
+                raise ValueError("Enter the first eight hexadecimal digits of the installed build commit.")
+            if type(self.expected_mask) is not int or self.expected_mask & ~0x007C:
+                raise ValueError("The expected mask can only use feature bits 2 through 6.")
 
 
 def _destination(base, started):
@@ -46,8 +60,48 @@ def _destination(base, started):
     return folder
 
 
-def run(config, stop=None, progress=None, output=None):
-    """Run one test plan. Never substitute a simulation for a missing USB device."""
+def _powered_test(runner, power, trace):
+    """Keep both ACK peers open from the first prompt through explicit power-off."""
+    runner.check_stop()
+    state = runner.result["power"]
+    on, off = Event(), Event()
+    completed = False
+    try:
+        power("on", "Both adapters are open. Switch on the verified filter supply. "
+              "Confirm when the board is powered and stable.", on)
+        while not on.wait(0.05):
+            runner.check_stop()
+        state["on_confirmed"] = True
+        runner.check_stop()
+        runner.execute()
+        trace.flush()
+        completed = True
+    finally:
+        # The board can still send periodic status, even after a failed diagnostic.
+        # Stop and window close never confirm power removal. Keep reading without
+        # sending until the operator confirms, including after a USB/trace fault.
+        status = "Checks complete." if completed else "Test interrupted."
+        power("off", status + " Switch off the filter supply and verify power "
+              "is removed. Keep both CANables connected until you confirm.", off)
+        runner.stage = "Power off"
+        try:
+            while not off.wait(0.001):
+                runner.listen(0.02, shutdown=True)
+        except (Exception, KeyboardInterrupt):
+            state["monitor_interrupted"] = True
+            if completed:  # Preserve an earlier test failure if shutdown also fails.
+                raise
+        finally:
+            # A broken read cannot safely be retried, but the remaining peer
+            # still needs to stay open. Do not use the cancellation event here.
+            off.wait()
+            state["off_confirmed"] = True
+
+
+def run(config, stop=None, progress=None, output=None, power=None):
+    """For live tests power(phase, message, event) requests operator confirmation."""
+    if config.mode == "run" and not callable(power):
+        raise ValueError("A filter test requires interactive power confirmation.")
     started = datetime.now(timezone.utc)
     folder = _destination(output, started)
     simulated = config.mode == "simulate"
@@ -56,7 +110,15 @@ def run(config, stop=None, progress=None, output=None):
                   backend="simulation" if simulated else config.backend,
                   scenario=config.scenario if simulated else "", cases=[], snapshots=[],
                   counts=dict(echo=0, status=0, error=0, other=0))
+    if config.mode == "run":
+        result["power"] = dict(on_confirmed=False, off_confirmed=False, monitor_interrupted=False)
+    if config.mode != "calibrate":
+        result["startup"] = dict(expected_revision="00000000" if simulated else config.expected_revision.lower(),
+                                 expected_mask=0x0064 if simulated else config.expected_mask,
+                                 required_s=STARTUP_SECONDS, elapsed_s=0,
+                                 verdict="INCONCLUSIVE", detail="")
     verdict = "INCONCLUSIVE"
+    observed_failure = None
     with (folder / "frames.csv").open("x", encoding="utf-8", newline="") as trace:
         writer = csv.writer(trace)
         writer.writerow(["elapsed_us", "stage", "port", "event", "can_id", "dlc", "data_hex",
@@ -68,13 +130,22 @@ def run(config, stop=None, progress=None, output=None):
             connection = (nullcontext(Simulator(config.scenario)) if simulated else
                           open_pair(config.backend, config.a, config.b, stop))
             with connection as link:
-                Runner(link, result, writer, stop, progress).execute()
+                runner = Runner(link, result, writer, stop, progress)
+                try:
+                    if config.mode == "run":
+                        _powered_test(runner, power, trace)
+                    else:
+                        runner.execute()
+                except Failure as exc:
+                    # USB shutdown may raise another exception during __exit__.
+                    observed_failure = str(exc)
+                    raise
             if stop.is_set():
                 raise Interrupted("Stopped before the run finished.")
             verdict = "PASS"
             reason = {"simulate": "Simulation passed. No hardware was tested.",
                       "calibrate": "Both directions matched on the calibration cable.",
-                      "run": "All three forwarding checks passed with stable filter diagnostics."}[config.mode]
+                      "run": "Startup and all three forwarding checks passed. Power-off confirmed."}[config.mode]
         except Failure as exc:
             verdict, reason = "FAIL", str(exc)
         except Interrupted as exc:
@@ -87,6 +158,10 @@ def run(config, stop=None, progress=None, output=None):
             # USB errors can contain personal device identifiers and system paths.
             reason = f"Run interrupted ({type(exc).__name__}). Check drivers, USB and report storage."
 
+    if observed_failure and verdict != "FAIL":
+        verdict, reason = "FAIL", observed_failure + " Adapter cleanup was interrupted."
+    if "startup" in result and not result["startup"]["detail"]:
+        result["startup"].update(verdict=verdict, detail=reason)
     if result["cases"] and not result["cases"][-1]["detail"]:
         result["cases"][-1].update(verdict=verdict, detail=reason)
     result.update(verdict=verdict, reason=reason)
@@ -94,3 +169,20 @@ def run(config, stop=None, progress=None, output=None):
     report = folder / "index.html"
     report.write_text(render(result), encoding="utf-8")
     return report, result
+
+
+def worker(events, stop, config=None, backend=None):
+    """Both front ends control the run on a worker thread via the same queue."""
+    def progress(name, sent, expected):
+        events.put(("progress", (name, sent, expected)))
+
+    def power(phase, message, confirmation):
+        events.put(("power", (phase, message, confirmation)))
+
+    try:
+        if config is None:
+            events.put(("devices", discover(backend)))
+        else:
+            events.put(("done", run(config, stop=stop, progress=progress, power=power)))
+    except Exception as exc:
+        events.put(("error", str(exc) or type(exc).__name__))

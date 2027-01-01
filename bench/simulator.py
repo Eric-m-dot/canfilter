@@ -18,6 +18,9 @@ class Simulator:
     def now(self):
         return self.clock
 
+    def verify_connected(self):
+        """Both virtual adapters stay connected throughout a simulation."""
+
     def queue(self, side, frame, delay=0.001):
         when = max(self.clock + delay, self.events[-1][0] if self.events else 0)
         self.events.append((when, side, frame))
@@ -33,10 +36,15 @@ class Simulator:
     def state(self):
         state = bytearray(60)
         state[0] = 1
+        state[1] = int(self.clock < 120)  # Healthy normal-mode checkpoint.
         pack_into("<H", state, 2, 0x64)
-        pack_into("<I", state, 8, 130000 + int(1000 * self.clock))
+        pack_into("<I", state, 8, int(1000 * self.clock))
         pack_into("<I", state, 36, self.received)
+        state[56:58] = bytes([2, 2])  # HAL_CAN_STATE_LISTENING
         return bytes(state)
+
+    def health(self):
+        return bytes.fromhex("010001010180000064000000")
 
     def diagnostic(self, data):
         if data == FLOW:
@@ -45,10 +53,11 @@ class Simulator:
                 self.queue("A", Frame(RESPONSE, part), 0.010 * seq)
             self.remaining = b""
         else:
-            payload = self.state() if data[1] == 2 else bytes.fromhex("010001010180000064000000")
+            payload = self.state() if data[1] == 2 else self.health()
             self.remaining = payload[6:]
             self.queue("A", Frame(STATUS, bytes(8)))
-            self.queue("A", Frame(RESPONSE, bytes([0x10, len(payload)]) + payload[:6]))
+            # Allow one simulated main-loop interval for the first response.
+            self.queue("A", Frame(RESPONSE, bytes([0x10, len(payload)]) + payload[:6]), 0.005)
 
     def send(self, side, frame):
         self.received += 1

@@ -1,14 +1,15 @@
 """Offline application regressions. No physical adapters or vehicle traces."""
-from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import csv
 from dataclasses import replace
 import io
 import json
 from pathlib import Path
+from queue import SimpleQueue
 import struct
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 
@@ -24,7 +25,22 @@ from bench.simulator import Simulator
 
 
 def live(mode="run", **kwargs):
+    if mode == "run":
+        kwargs.setdefault("expected_revision", "00000000")
     return app.Config(mode=mode, confirmed=True, a="COM3", b="COM4", **kwargs)
+
+
+def alter_reply(link, service, offset, data, after=0):
+    """Inject firmware v1 payload bytes before the simulator builds its ISO-TP frames."""
+    original = getattr(link, service)
+
+    def reply():
+        payload = bytearray(original())
+        if link.now() >= after:
+            payload[offset:offset + len(data)] = data
+        return bytes(payload)
+
+    setattr(link, service, reply)
 
 
 class BenchTests(unittest.TestCase):
@@ -37,6 +53,8 @@ class BenchTests(unittest.TestCase):
         self.addCleanup(opening.stop)
 
     def exercise(self, config=app.Config(), **kwargs):
+        if config.mode == "run":
+            kwargs["power"] = lambda phase, message, confirmation: confirmation.set()
         path, result = app.run(config, output=self.output, **kwargs)
         self.assertEqual(path.parent.parent, self.output.resolve())
         self.assertEqual(result, json.loads(path.with_name("result.json").read_text()))
@@ -50,9 +68,9 @@ class BenchTests(unittest.TestCase):
         self.tx = [row for row in rows if row["event"] == "submit"]
         return result
 
-    def fake_run(self, link, mode="run", **kwargs):
+    def fake_run(self, link, mode="run", **settings):
         self.open_pair.return_value = nullcontext(link)
-        return self.exercise(live(mode), **kwargs)
+        return self.exercise(live(mode, **settings))
 
     def test_full_plan_and_artifacts(self):
         events = []
@@ -61,11 +79,11 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual([c["matched"] for c in result["cases"]], [100, 100, 200])
         self.assertEqual(events[-1], ("S3", 200, 200))
-        self.assertEqual(result["counts"]["echo"], 424)
-        self.assertEqual(result["counts"]["status"], 12)
-        self.assertEqual(len(self.tx), 424)
+        self.assertEqual(result["counts"]["echo"], 480)
+        self.assertEqual(result["counts"]["status"], 40)
+        self.assertEqual(len(self.tx), 480)
         self.assertEqual({r["can_id"] for r in self.tx}, {"0x123", "0x456", "0x2A1"})
-        snapshots = result["snapshots"]
+        snapshots = result["snapshots"][-6:]
         self.assertEqual(len(snapshots), 6)
         self.assertEqual([end["received"] - start["received"]
                           for start, end in zip(snapshots[::2], snapshots[1::2])], [102, 102, 202])
@@ -95,6 +113,7 @@ class BenchTests(unittest.TestCase):
     def test_calibration_has_no_diagnostics(self):
         result = self.fake_run(Simulator(), "calibrate")
         self.assertEqual(result["verdict"], "PASS")
+        self.assertNotIn("startup", result)
         self.assertEqual(result["snapshots"], [])
         self.assertEqual([(c["name"], c["matched"]) for c in result["cases"]], [("C1", 10), ("C2", 10)])
         self.assertEqual([r["can_id"] for r in self.tx], ["0x123"]*10 + ["0x456"]*10)
@@ -124,7 +143,7 @@ class BenchTests(unittest.TestCase):
 
     def test_stop_mid_case_and_before_open(self):
         stop = Event()
-        result = self.exercise(stop=stop, progress=lambda *args: stop.set())
+        result = self.exercise(stop=stop, progress=lambda stage, *_: stage == "S1" and stop.set())
         self.assertEqual(result["verdict"], "INCONCLUSIVE")
         self.assertEqual(result["cases"][0]["sent"], 1)
         self.assertEqual(self.exercise(live(), stop=stop)["verdict"], "INCONCLUSIVE")
@@ -142,7 +161,7 @@ class BenchTests(unittest.TestCase):
         (self.output / ".git").touch()
         for folder in (self.output / "logs", ROOT):
             with self.assertRaises(ValueError):
-                app.run(live(), output=folder)
+                app.run(live(), output=folder, power=Mock())
         self.open_pair.assert_not_called()
 
     def test_missing_or_invalid_diagnostics(self):
@@ -170,29 +189,365 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual(self.fake_run(link)["verdict"], expected)
                 self.assertTrue(all(row["stage"] != "S2" for row in self.tx))
 
-    def test_unhealthy_board_stops_before_markers(self):
-        link = Simulator()
-        original = link.diagnostic
-
-        def unhealthy(data):
-            original(data)
-            if data == request(3):
-                link.remaining = b"\0\1" + link.remaining[2:]  # watchdog blocked
-
-        link.diagnostic = unhealthy
-        self.assertEqual(self.fake_run(link)["verdict"], "INCONCLUSIVE")
+    def assert_startup_blocked(self, result, verdict="INCONCLUSIVE"):
+        self.assertEqual(result["verdict"], verdict)
+        self.assertEqual(result["startup"]["verdict"], verdict)
+        self.assertTrue(result["startup"]["detail"])
+        self.assertFalse(result["cases"])
         self.assertEqual({r["can_id"] for r in self.tx}, {"0x2A1"})
+
+    def test_startup_window_precedes_all_markers(self):
+        link = Simulator()
+        events = []
+        self.open_pair.return_value = nullcontext(link)
+        result = self.exercise(live(), progress=lambda *args: events.append(args))
+        self.assertEqual(result["verdict"], "PASS")
+        startup = result["startup"]
+        self.assertEqual(startup["verdict"], "PASS")
+        self.assertEqual(startup["required_s"], 130)
+        self.assertGreaterEqual(startup["elapsed_s"], 130)
+        self.assertEqual(startup["expected_revision"], "00000000")
+        self.assertEqual(startup["expected_mask"], 0x0064)
+        self.assertEqual(events[:131], [("Startup", i, 130) for i in range(131)])
+        self.assertEqual(events[131], ("S1", 1, 100))
+        boot = result["snapshots"][:-6]
+        self.assertEqual(len(boot), 14)
+        self.assertLess(boot[0]["uptime_ms"], 1000)
+        self.assertGreaterEqual(boot[-1]["uptime_ms"] - boot[0]["uptime_ms"], 130000)
+        for prev, current in zip(boot, boot[1:]):
+            self.assertEqual(current["received"] - prev["received"], 4)
+            self.assertAlmostEqual(current["uptime_ms"] - prev["uptime_ms"], 10000, delta=150)
+        first = next(i for i, row in enumerate(self.tx) if row["can_id"] != "0x2A1")
+        self.assertGreaterEqual(int(self.tx[first]["elapsed_us"]) - int(self.tx[0]["elapsed_us"]), 130_000_000)
+        self.assertEqual([row["data_hex"] for row in self.tx[:first]],
+                         [p.hex().upper() for p in (request(3), FLOW, request(2), FLOW)] * 15)
+        self.assertTrue(all(row["port"] == "A" for row in self.tx[:first]))
+
+    def test_startup_wrong_firmware_or_intended_settings(self):
+        for settings in (dict(expected_revision="deadbeef"), dict(expected_mask=0x0060),
+                         dict(expected_mask=0x0074)):
+            with self.subTest(settings=settings):
+                self.assert_startup_blocked(self.fake_run(Simulator(), **settings))
+                self.assertEqual(len(self.tx), 4)
+
+    def test_startup_matching_passthrough_and_retained_boot_count(self):
+        link = Simulator()
+        # PIN, POR and software reset flags can coexist on a healthy boot.
+        alter_reply(link, "health", 1, bytes([7, 3, 2, 0]))
+        alter_reply(link, "health", 8, b"\x74\0")
+        alter_reply(link, "state", 1, bytes.fromhex("027400deadbeef"))
+        result = self.fake_run(link, expected_revision="deadbeef", expected_mask=0x0074)
+        self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["snapshots"][-1]["mode"], 2)
+
+    def test_startup_unsafe_baseline(self):
+        # Include nonzero high bytes on each cumulative error counter.
+        for offset in (28, 32, 48, 52):
+            with self.subTest(counter=offset):
+                link = Simulator()
+                alter_reply(link, "state", offset, struct.pack("<I", 256))
+                self.assert_startup_blocked(self.fake_run(link))
+        for offset, value in ((1, 0x0A), (1, 0x10), (2, 10), (3, 2), (3, 4),
+                              (4, 3), (5, 0x81), (7, 8)):
+            with self.subTest(health=offset, value=value):
+                link = Simulator()
+                alter_reply(link, "health", offset, bytes([value]))
+                self.assert_startup_blocked(self.fake_run(link))
+        for offset in (56, 57):
+            with self.subTest(controller=offset):
+                link = Simulator()
+                alter_reply(link, "state", offset, b"\x00")
+                self.assert_startup_blocked(self.fake_run(link))
+
+    def test_startup_changes_in_last_interval(self):
+        for service, offset, data in (("health", 1, b"\x04"), ("health", 2, b"\x02"),
+                                      ("state", 4, b"\x77"), ("state", 8, bytes(4)),
+                                      ("state", 48, b"\x01")):
+            with self.subTest(service=service, offset=offset):
+                link = Simulator()
+                alter_reply(link, service, offset, data, after=125)
+                self.assert_startup_blocked(self.fake_run(link), "FAIL")
+        link = Simulator()
+        alter_reply(link, "state", 36, struct.pack("<I", 100), after=125)
+        self.assert_startup_blocked(self.fake_run(link))
+
+    def test_startup_requires_healthy_checkpoint_in_normal_mode(self):
+        link = Simulator()
+        alter_reply(link, "state", 1, b"\x01")  # CRASH_STATE_PENDING never clears.
+        self.assert_startup_blocked(self.fake_run(link))
+
+    def test_startup_monitors_both_ports_between_snapshots(self):
+        for side, frame, verdict in (("A", Frame(0, bytes(8), error=True), "FAIL"),
+                                     ("B", Frame(0x123, bytes(8)), "INCONCLUSIVE")):
+            with self.subTest(side=side):
+                link = Simulator()
+                self.open_pair.return_value = nullcontext(link)
+
+                def inject(stage, seconds, required):
+                    if stage == "Startup" and seconds == 65:
+                        link.queue(side, frame)
+
+                self.assert_startup_blocked(self.exercise(live(), progress=inject), verdict)
+                self.assertLess(link.now(), 66)
+
+    def test_startup_requires_continuous_observation_and_advancing_board_clock(self):
+        link = Simulator()
+        self.open_pair.return_value = nullcontext(link)
+
+        def suspended(stage, seconds, required):
+            if stage == "Startup" and seconds == 65:
+                link.clock += 15
+
+        self.assert_startup_blocked(self.exercise(live(), progress=suspended))
+        self.assertEqual(len(self.tx), 7 * 4)  # No burst to replace the missed samples.
+        # Still monotonically increasing, but several seconds behind the host.
+        link = Simulator()
+        alter_reply(link, "state", 8, struct.pack("<I", 126000), after=125)
+        self.assert_startup_blocked(self.fake_run(link))
+
+    def test_stop_during_startup(self):
+        stop = Event()
+
+        def progress(stage, elapsed, required):
+            if stage == "Startup" and elapsed == 65:
+                stop.set()
+
+        result = self.exercise(stop=stop, progress=progress)
+        self.assert_startup_blocked(result)
+        self.assertEqual(result["startup"]["elapsed_s"], 65)
+
+
+class PoweredSessionTests(unittest.TestCase):
+    """Use real worker events and a virtual clock. Never open a physical USB port."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.output = Path(temp.name)
+        self.link = Simulator()
+        self.closed = Event()
+        self.stop = Event()
+        self.events = SimpleQueue()
+
+        @contextmanager
+        def connected(*args):
+            try:
+                yield self.link
+            finally:
+                self.closed.set()
+
+        for mock in (patch.object(app, "open_pair", side_effect=connected),
+                     patch.object(app, "_destination", return_value=self.output)):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def prompt(self, expected):
+        while True:
+            kind, data = self.events.get(timeout=3)
+            if kind != "progress":
+                break
+        self.assertEqual(kind, "power")
+        phase, message, confirmation = data
+        self.assertEqual(phase, expected)
+        self.assertFalse(self.closed.is_set())
+        self.assertFalse(confirmation.is_set())
+        return confirmation
+
+    def start(self, **kwargs):
+        self.thread = Thread(target=app.worker, args=(self.events, self.stop, live(**kwargs)), daemon=True)
+        self.thread.start()
+        on = self.prompt("on")
+        self.assertEqual(self.link.received, 0)
+        return on
+
+    def finish(self, off, verdict):
+        sent = self.link.received
+        self.assertFalse(self.closed.is_set())
+        self.assertFalse((self.output / "result.json").exists())
+        off.set()
+        self.thread.join(timeout=3)
+        self.assertFalse(self.thread.is_alive())
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.link.received, sent)
+        kind, (path, result) = self.events.get(timeout=1)
+        self.assertEqual(kind, "done")
+        self.assertEqual(result["verdict"], verdict)
+        self.assertTrue(result["power"]["off_confirmed"])
+        self.assertEqual(result, json.loads(path.with_name("result.json").read_text()))
+        html = path.read_text(encoding="utf8")
+        self.assertIn("Power off confirmed", html)
+        self.assertIn("Startup verification", html)
+        with path.with_name("frames.csv").open(newline="") as trace:
+            shutdown = [row for row in csv.DictReader(trace) if row["stage"] == "Power off"]
+        self.assertTrue(all(row["event"] == "receive" for row in shutdown))
+        return result
+
+    def test_pass_keeps_receiving_until_explicit_off(self):
+        self.start().set()
+        off = self.prompt("off")
+        self.assertEqual(self.link.received, 480)
+        self.wait_for_shutdown_frame("A", Frame(0x2A8, bytes(8)))
+        result = self.finish(off, "PASS")
+        self.assertEqual(result["counts"]["status"], 41)
+        self.assertTrue(result["power"]["on_confirmed"])
+        self.assertFalse(result["power"]["monitor_interrupted"])
+
+    def wait_for_shutdown_frame(self, side, frame):
+        # Synchronize on consumption rather than a wall-clock sleep. The worker
+        # continues receiving while the operator considers the OFF prompt.
+        read = Event()
+        poll = self.link.poll
+
+        def deliver(seconds):
+            self.link.poll = poll
+            read.set()
+            return side, frame
+
+        self.link.poll = deliver
+        self.assertTrue(read.wait(2))
+        self.assertFalse(self.closed.is_set())
+
+    def test_cancel_before_power_on_still_requires_off(self):
+        stale_on = self.start()
+        self.stop.set()
+        off = self.prompt("off")
+        stale_on.set()
+        result = self.finish(off, "INCONCLUSIVE")
+        self.assertFalse(result["power"]["on_confirmed"])
+        self.assertEqual(self.link.received, 0)
+
+    def test_cancel_during_startup_keeps_pair_open(self):
+        poll = self.link.poll
+
+        def cancel(seconds):
+            if self.link.now() > 35:
+                self.stop.set()
+            return poll(seconds)
+
+        self.link.poll = cancel
+        self.start().set()
+        off = self.prompt("off")
+        self.wait_for_shutdown_frame("A", Frame(RESPONSE, bytes(8)))
+        result = self.finish(off, "INCONCLUSIVE")
+        self.assertFalse(result["power"]["monitor_interrupted"])
+        self.assertTrue(result["power"]["on_confirmed"])
+        self.assertEqual(result["startup"]["verdict"], "INCONCLUSIVE")
+        self.assertFalse(result["cases"])
+
+    def test_setup_mismatch_waits_for_power_off(self):
+        self.start(expected_revision="DEADBEEF").set()
+        result = self.finish(self.prompt("off"), "INCONCLUSIVE")
+        self.assertEqual(result["startup"]["expected_revision"], "deadbeef")
+        self.assertFalse(result["cases"])
+
+    def test_forwarding_fault_holds_ports(self):
+        self.link.scenario = "duplicate"
+        self.start().set()
+        result = self.finish(self.prompt("off"), "FAIL")
+        self.assertEqual(result["cases"][0]["verdict"], "FAIL")
+        self.assertEqual(result["startup"]["verdict"], "PASS")
+
+    def test_cleanup_error_preserves_observed_failure(self):
+        @contextmanager
+        def broken_cleanup(*args):
+            try:
+                yield self.link
+            finally:
+                self.closed.set()
+                raise OSError("private serial details")
+
+        app.open_pair.side_effect = broken_cleanup
+        self.link.scenario = "error"
+        self.start().set()
+        result = self.finish(self.prompt("off"), "FAIL")
+        self.assertIn("CAN error frame", result["reason"])
+        self.assertIn("cleanup", result["reason"])
+        self.assertEqual(result["cases"][0]["verdict"], "FAIL")
+        self.assertNotIn("private serial", json.dumps(result))
+
+    def test_lost_adapter_keeps_remaining_peer_open_and_redacts_error(self):
+        retried = Event()
+
+        def lost(seconds):
+            if self.link.poll.call_count >= 2:
+                retried.set()
+            raise OSError("USB serial 123")
+
+        self.link.poll = Mock(side_effect=lost)
+        self.start().set()
+        off = self.prompt("off")
+        self.assertTrue(retried.wait(2))
+        result = self.finish(off, "INCONCLUSIVE")
+        self.assertTrue(result["power"]["monitor_interrupted"])
+        self.assertNotIn("USB serial", json.dumps(result))
+
+    def test_error_during_shutdown_prevents_pass(self):
+        self.start().set()
+        off = self.prompt("off")
+        self.wait_for_shutdown_frame("B", Frame(0, b"", dlc=0, error=True))
+        result = self.finish(off, "FAIL")
+        self.assertEqual(result["counts"]["error"], 1)
+        self.assertTrue(result["power"]["monitor_interrupted"])
+
+    def test_control_inputs_required_before_open(self):
+        for revision in ("", "1234567", "12345678a", "1234567z", " 12345678"):
+            with self.assertRaises(ValueError):
+                live(expected_revision=revision)
+        for mask in (-4, 0x80, 0x01, 0x10064, "0x64"):
+            with self.assertRaises(ValueError):
+                live(expected_mask=mask)
+        self.assertEqual(app.parse_mask("0064"), 0x64)
+        self.assertEqual(app.parse_mask("0x0074"), 0x74)
+        with self.assertRaises(ValueError):
+            app.parse_mask("-0x01")
+        with self.assertRaises(ValueError):
+            app.run(live())
+        with patch.object(sys.stdin, "isatty", return_value=False), self.assertRaises(ValueError):
+            cli._live(live())
+        with (patch.object(sys.stdin, "isatty", return_value=True), redirect_stdout(io.StringIO()),
+              self.assertRaises(ValueError)):
+            cli._live(live())
+        app.open_pair.assert_not_called()
+
+    def test_cli_requires_explicit_off_even_after_interrupt(self):
+        answers = [KeyboardInterrupt, "", KeyboardInterrupt, EOFError, "on", "off"]
+        with (patch.object(sys.stdin, "isatty", return_value=True),
+              patch("builtins.input", side_effect=answers) as read,
+              patch.object(cli.time, "sleep"), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()),
+              patch.object(sys.stdout, "isatty", return_value=True)):
+            path, result = cli._live(live())
+        self.assertEqual(read.call_count, len(answers))
+        self.assertTrue(self.closed.is_set())
+        self.assertEqual(self.link.received, 0)
+        self.assertTrue(result["power"]["off_confirmed"])
+        self.assertFalse(result["power"]["on_confirmed"])
+        self.assertEqual(result["verdict"], "INCONCLUSIVE")
+
+    def test_cli_live_success(self):
+        args = ["bench", "run", "--backend", "slcan", "--a", "COM3", "--b", "COM4",
+                "--revision", "00000000", "--isolated", "--mask", "0x0064"]
+        with (patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys, "argv", args),
+              patch("builtins.input", side_effect=["on", "off"]), redirect_stdout(io.StringIO()) as output,
+              patch.object(sys.stdout, "isatty", return_value=True)):
+            self.assertEqual(cli.main(), 0)
+        self.assertIn("130/130 seconds", output.getvalue())
+        self.assertIn("Power-off confirmed", output.getvalue())
+        self.assertTrue(self.closed.is_set())
 
 
 class InterfaceTests(unittest.TestCase):
     def test_cli_requires_confirmation_and_returns_verdict(self):
-        with patch.object(cli, "run") as run, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+        with (patch.object(cli, "run") as run, patch.object(cli, "_live") as powered,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
             for mode in ("calibrate", "run"):
                 args = ["bench", mode, "--backend", "slcan", "--a", "COM3", "--b", "COM4"]
+                if mode == "run":
+                    args.extend(("--revision", "00000000"))
                 with patch.object(sys, "argv", args), self.assertRaises(SystemExit) as exc:
                     cli.main()
                 self.assertEqual(exc.exception.code, 2)
             run.assert_not_called()
+            powered.assert_not_called()
             for verdict, code in (("PASS", 0), ("FAIL", 1), ("INCONCLUSIVE", 2)):
                 run.return_value = ("index.html", dict(verdict=verdict, reason="", cases=[]))
                 with patch.object(sys, "argv", ["bench", "simulate"]):
@@ -248,6 +603,8 @@ class InterfaceTests(unittest.TestCase):
     def test_gs_usb_driver_selection_and_echo(self):
         driver, util = Mock(), Mock()
         a, b = Mock(), Mock()
+        for bus in (a, b):
+            bus.gs_usb.gs_usb.ctrl_transfer.return_value = bytes(2)
         driver.Bus.side_effect = [a, b]
         a.recv.return_value = Mock(arbitration_id=0x123, data=bytes(8), dlc=8, is_extended_id=False,
                                    is_remote_frame=False, is_fd=False, is_error_frame=False, is_rx=False)
@@ -264,6 +621,23 @@ class InterfaceTests(unittest.TestCase):
         self.assertEqual(util.dispose_resources.call_count, 2)
         a.shutdown.assert_called_once()
         b.shutdown.assert_called_once()
+
+    def test_quiet_gs_usb_disconnect_is_detected_without_can_sends(self):
+        a, b = Mock(), Mock()
+        a.recv.return_value = b.recv.return_value = None
+        a.gs_usb.gs_usb.ctrl_transfer.return_value = bytes(2)
+        b.gs_usb.gs_usb.ctrl_transfer.side_effect = [bytes(2), OSError("private USB details")]
+        pair = usb.Pair({"A": a, "B": b}, Mock(), "gs_usb")
+        pair.now = Mock(return_value=0)
+        pair.verify_connected()
+        self.assertIsNone(pair.poll(0.01))
+        pair.now.return_value = 1
+        with self.assertRaisesRegex(Interrupted, "status check failed on B"):
+            pair.poll(0.01)
+        for bus in (a, b):
+            bus.gs_usb.gs_usb.ctrl_transfer.assert_called_with(0x80, 0, data_or_wLength=2, timeout=100)
+            self.assertEqual(bus.gs_usb.gs_usb.ctrl_transfer.call_count, 2)
+            bus.send.assert_not_called()
 
 
 if __name__ == "__main__":

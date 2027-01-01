@@ -57,6 +57,23 @@ class Pair:
         self.message = message
         self.backend = backend
         self.index = 0
+        self.next_check = 0
+
+    def verify_connected(self):
+        # gs-usb 0.3.1 treats all USB read errors as empty polls, including
+        # removal of the quiet B peer. Probe each open handle without rescanning
+        # or sending a CAN frame. USB presence alone cannot prove a CAN ACK.
+        if self.backend == "gs_usb":
+            for side, bus in self.buses.items():
+                device = bus.gs_usb.gs_usb
+                try:
+                    # Standard device GET_STATUS with a bounded USB timeout.
+                    reply = device.ctrl_transfer(0x80, 0, data_or_wLength=2, timeout=100)
+                except OSError as exc:
+                    raise Interrupted(f"USB status check failed on {side}. Check both adapters.") from exc
+                if len(reply) != 2:
+                    raise Interrupted(f"Incomplete USB status on {side}. Check both adapters.")
+        self.next_check = self.now() + 1.0
 
     def send(self, side, frame):
         msg = self.message(arbitration_id=frame.identifier, is_extended_id=False,
@@ -64,6 +81,8 @@ class Pair:
         self.buses[side].send(msg, timeout=0.25)
 
     def poll(self, seconds):
+        if self.backend == "gs_usb" and self.now() >= self.next_check:
+            self.verify_connected()
         # At 10 Hz per source a single reader alternating short waits keeps both
         # interfaces drained. In python-can 4.6.1 exactly 0 requests a single
         # 1 ms gs_usb read. Positive timeouts can retry with a sub-ms remainder
@@ -112,4 +131,7 @@ def open_pair(backend, a, b, stop):
                 stack.callback(bus.serialPortOrig.close)
             stack.callback(bus.shutdown)
             buses[side] = bus
-        yield Pair(buses, can.Message, backend)
+        pair = Pair(buses, can.Message, backend)
+        pair.verify_connected()
+        yield pair
+        pair.verify_connected()

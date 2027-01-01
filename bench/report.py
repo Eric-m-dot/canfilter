@@ -107,6 +107,32 @@ def _case(case):
     <tbody>{rows}</tbody></table></div></article>"""
 
 
+def _startup(result):
+    startup = result.get('startup')
+    if not startup:
+        return ''
+    mask = startup['expected_mask']
+    metrics = _metrics([
+        ('Observed seconds', f'{startup["elapsed_s"]} / {startup["required_s"]}'),
+        ('Expected revision', startup['expected_revision']),
+        ('Expected mask', f'0x{mask:04X}'),
+        ('Expected mode', 'Passthrough' if mask & 0x10 else 'Normal'),
+    ])
+    confirmations = ''
+    if 'power' in result:
+        power = result['power']
+        on = 'confirmed' if power['on_confirmed'] else 'unconfirmed'
+        off = 'confirmed' if power['off_confirmed'] else 'unconfirmed'
+        confirmations = (f'<p class="muted">Operator confirmations &nbsp; Power on {on} · Power off {off}. '
+                         'Supply voltage is not measured by the app.</p>')
+        if power['monitor_interrupted']:
+            confirmations += '<p class="issue">Monitoring was interrupted during power-down.</p>'
+    verdict = startup['verdict']
+    return f"""<h2>Startup verification</h2>
+    <div class="case"><span class="badge {_tone(verdict)}">{_text(verdict)}</span>
+    <span>{_text(startup['detail'])}</span></div>{metrics}{confirmations}"""
+
+
 def _snapshots(snapshots):
     if not snapshots:
         return '<p class="muted">No diagnostic snapshots recorded. Filter health was not verified.</p>'
@@ -116,13 +142,13 @@ def _snapshots(snapshots):
         mask = snap['mask']
         fields = (snap['revision'], modes.get(snap['mode'], snap['mode']),
                   f'0x{mask:04X}' if isinstance(mask, int) else mask, snap['uptime_ms'],
-                  snap['starts'], snap['received'], snap['rx_errors'], snap['send_errors'],
+                  snap['starts'], f'0x{snap["reset_flags"]:02X}', snap['received'], snap['rx_errors'], snap['send_errors'],
                   snap['can_errors'], snap['overflows'])
         cells = ''.join(f'<td>{_text(value)}</td>' for value in fields)
         rows.append(f'<tr><th scope="row">{_text(snap["stage"])}</th>{cells}</tr>')
     return f"""<div class="scroll"><table class="snap" aria-label="Filter diagnostics">
     <thead><tr><th>Stage</th><th>Revision</th><th>Mode</th><th>Mask</th><th>Uptime (ms)</th>
-    <th>Starts</th><th>RX</th><th>RX errors</th><th>TX errors</th><th>CAN errors</th><th>Overflow</th></tr></thead>
+    <th>Starts</th><th>Reset flags</th><th>RX</th><th>RX errors</th><th>TX errors</th><th>CAN errors</th><th>Overflow</th></tr></thead>
     <tbody>{''.join(rows)}</tbody></table></div>
     <p class="muted">Counters are cumulative within a boot. RX includes diagnostic requests.
     Overflow counts software queue events.</p>"""
@@ -156,6 +182,7 @@ def render(result: dict) -> str:
  · {_text(result['bitrate'])} bit/s{scenario}</p>
 <div class="summary {_tone(verdict)}"><strong>{_text(verdict)}</strong><p>{_text(result['reason'])}</p></div>
 {totals}
+{_startup(result)}
 <h2>Results by direction</h2>
 <p class="muted">Sent counts host submissions. A match requires reception at the opposite adapter.</p>
 {details}

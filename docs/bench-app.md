@@ -29,9 +29,25 @@ Identify and label the adapters individually before wiring. Recheck assignments 
 ## First physical session
 
 1. **Calibrate the adapters.** Follow [step 2](bench.md#2-check-the-two-adapters-before-introducing-the-filter). With the filter removed, A and B share one correctly terminated cable. Select **Adapter calibration**, choose the interface, click **Refresh**, select A and B and confirm the isolated wiring. Click **Calibrate adapters**. Require 10/10 in both directions, C1 then C2. Resolve any loss or error before proceeding.
-2. **Separate the networks.** Wait for the app to release both ports. Remove power before rewiring. Complete the mapping, termination, power, firmware identity and startup checks in [steps 3–4](bench.md#3-map-the-unpowered-filter-and-terminate-both-networks), including the 130-second observation. Keep a private [run sheet](bench-run-template.md). The app does not automate these checks.
-3. **Test the filter.** A goes only to CAN1, B only to CAN2. Each segment has its own termination. Select **Filter test**, refresh and recheck the selected channels. Confirm again, then click **Test filter**. The app checks for unexpected traffic for 250 ms, queries the firmware and runs the [S1–S3 cases](bench.md#5-prove-forwarding-at-low-load). Allow roughly 35–45 seconds. Compare the reported revision, operating mode and feature mask with your recorded build and intended setup.
-4. **Review the result.** Open the report, record the path privately and follow the [shutdown procedure](bench.md#6-close-the-session). **Stop** requests cancellation and waits for driver cleanup. A USB call can delay shutdown. Wait for completion before changing connections. After a fault, investigate the first affected counter and repeat calibration before increasing the load.
+2. **Prepare the filter with power off.** After calibration, wait for the app to release the adapters. Follow [steps 3–4](bench.md#3-map-the-unpowered-filter-and-terminate-both-networks) for mapping, termination, supply checks and build identification. Connect A only to CAN1 and B only to CAN2. Keep a private [run sheet](bench-run-template.md). Leave the supply off for the standalone test.
+3. **Identify the expected build.** Select **Filter test**, refresh and verify the adapter assignments. Enter the first eight hexadecimal digits of the commit used to build the installed release. Use the recorded build, which can differ from the current checkout. The default mask `0x0064` expects normal mode. If the board was deliberately configured differently, enter that exact hexadecimal mask. Bit `0x0010` selects passthrough. These fields only specify what to verify. They never change the board.
+4. **Open both adapters first.** Confirm isolation, supply checks and power off, then click **Test filter**. Wait for **Confirm filter power ON** before enabling the verified supply. Check the current and rails manually. Click **Filter is ON** once stable. If anything looks wrong, switch off immediately and press **Stop**.
+5. **Observe startup and forwarding.** Leave the PC awake and both CANables connected. The app checks startup for 130 seconds before running the [S1–S3 cases](bench.md#5-prove-forwarding-at-low-load). Allow about three minutes plus operator time. No second diagnostic client is needed.
+6. **Power down before releasing either port.** At **Confirm filter power OFF**, switch off the supply and verify power is removed. Click **Filter is OFF** to release the adapters and finish the report. This step also applies after a failed check, **Stop**, or closing the window during the powered session. If the board was never turned on, verify it is still off. Do not force-quit the app or disconnect USB while the board is powered.
+7. **Review the report.** Save the report path on the private run sheet. After a fault, investigate the first affected counter and repeat calibration before increasing load.
+
+**Why the ports stay open.** The [firmware](../board/Core/Src/main.c) can continue sending `0x2A8` on CAN1 once it has received a diagnostic request. Closing its only active peer while the board remains powered can leave transmissions pending and trigger the watchdog. The app stops host submissions, keeps the same two active handles open and continues reading while it waits for the operator. Driver calls can delay a stop. There is no automatic power-off timeout. If a driver fails, the app retains any available handle until confirmation. A USB loss, host crash or forced termination can interrupt acknowledgement. Remove filter power immediately if the session is lost.
+
+## Startup verification
+
+After 250 ms of listening, the app reads firmware v1 health and state. It listens on both ports and repeats the pair every 10 seconds through 130 seconds, for 14 snapshots. Only read-only diagnostics and their flow-control frames are submitted during this interval. Even a board already reporting a long uptime must complete the entire observation. Simulation uses a virtual clock.
+
+- The reported revision, mode and mask must match the intended build and setup. Both CAN controllers must be listening. Load, save and watchdog state must be healthy. A watchdog reset flag, existing RX, TX or CAN errors, or a software overflow blocks forwarding.
+- A stable boot count of 1–9 is allowed. The entry count can include earlier boots. Changes to the revision, boot count, reset flags or configuration stop the run. The normal-mode state must show that the 120-second checkpoint cleared. Passthrough reports its own state code.
+- Each startup interval must account for exactly four diagnostic requests and flow-control frames combined. Uptime must advance with the host clock and reach at least 130,000 ms. The app rejects a missed one-second observation tick or a clock difference over one second. These are screening limits. The app does not verify electrical supply stability or every watchdog reload.
+- Both candleLight USB handles are checked with a read-only [USB status request](https://github.com/pyusb/pyusb/blob/master/usb/control.py) at opening, periodically while polling, before each forwarding case and before normal release. This helps detect disconnection on a quiet bus. It cannot establish CAN acknowledgement.
+
+## Forwarding checks
 
 | Case | Adapter A sends | Adapter B sends | Expected matches |
 | --- | --- | --- | --- |
@@ -48,7 +64,9 @@ The sender uses only standard DLC 8 markers `0x123` from A and `0x456` from B, p
 - **FAIL** identifies an observed discrepancy such as duplicate, out-of-order or invalid data, a reported CAN error, a reset or a new filter error. Injected simulation faults also fail. A failure does not by itself identify the faulty component.
 - **INCONCLUSIVE** means the test stopped or lacked trustworthy evidence. Examples include missing USB receptions, unexpected traffic, missing diagnostics, unresolved channel mapping and cancellation. Three consecutive unconfirmed markers stop further transmissions. A failed or inconclusive case ends the sequence. Only started cases appear. Missing counters refer to submitted frames.
 
-Before each filter case the app reads [health then state](phase4.md#measurement-rules), and reads state then health afterward. These version 1 services use ISO-TP request `0x2A1` and response `0x2A9`. Normal and passthrough modes are accepted. An older or unresponsive filter cannot pass. The two state readings bracket the test markers, the first state flow-control frame and the second state request. Expected firmware RX deltas are 102, 102 and 202. Periodic `0x2A8` status and flagged TX echoes are counted separately.
+Before each filter case the app reads [health then state](phase4.md#measurement-rules), and reads state then health afterward. These version 1 services use ISO-TP request `0x2A1` and response `0x2A9`. An older or unresponsive filter cannot pass. The two state readings bracket the test markers, the first state flow-control frame and the second state request. Expected firmware RX deltas are 102, 102 and 202. Periodic `0x2A8` status and flagged TX echoes are counted separately.
+
+**Startup verification** has its own verdict, elapsed time and expected settings. Power confirmations record operator actions. A successful startup alone does not pass a forwarding case. The build revision is a short identifier shared by debug and release builds of the same commit. Verify the installed image and hash independently.
 
 Each run saves `index.html`, `result.json` and `frames.csv` under `$HOME\CANFilter-Private\bench\runs` in a unique UTC directory. A destination inside a Git checkout is rejected. The CSV records host submission and receive times relative to the start, A/B, stage, flags, DLC, ID and bytes. Keep the entire directory private. Adapter serial numbers and port names are omitted.
 
@@ -74,8 +92,11 @@ The following are **separate live examples for different wiring**. Substitute ve
 ```
 
 ```powershell
-# Two separate buses through the verified filter
-& $py -B -m bench run --backend slcan --a COM3 --b COM4 --isolated
+# Two separate buses, verified filter still OFF
+$revision = Read-Host "First eight hex digits of the installed release commit"
+& $py -B -m bench run --backend slcan --a COM3 --b COM4 --isolated --revision $revision --mask 0x0064
 ```
+
+`run` requires an interactive terminal with input and output attached. Type `ON` only after both adapters open and the filter is powered. Type `OFF` only after verifying power removal. Ctrl+C requests a stop. It cannot confirm power-off. Simulation and direct-cable calibration skip both prompts.
 
 Tests return exit code 0 for PASS, 1 for FAIL and 2 for INCONCLUSIVE or invalid arguments. A driver failure never starts a simulation. A rejected setup or unwritable destination can prevent report creation.

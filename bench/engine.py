@@ -1,6 +1,6 @@
 """Low-load, isolated Phase 4 checks shared by the desktop app and CLI."""
-from .protocol import (CALIBRATION, FORWARDING, IDS, OPPOSITE, RESPONSE, STATUS,
-                       Interrupted, permitted, query, snapshot)
+from .protocol import (CALIBRATION, FORWARDING, IDS, OPPOSITE, RESPONSE, STARTUP_SECONDS,
+                       STATUS, Interrupted, permitted, query, snapshot)
 
 
 class Failure(Exception):
@@ -60,11 +60,12 @@ class Runner:
         self.link.send(side, frame)
         self.record(side, "submit", frame)
 
-    def listen(self, seconds, streams=None, diagnostic=False):
+    def listen(self, seconds, streams=None, diagnostic=False, *, shutdown=False):
         deadline = self.link.now() + seconds
         counts = self.result["counts"]
         while (left := deadline - self.link.now()) > 0:
-            self.check_stop()
+            if not shutdown:
+                self.check_stop()
             event = self.link.poll(left)
             if event is None:
                 continue
@@ -87,40 +88,97 @@ class Runner:
                 streams[source].observe(frame)
                 continue
             counts["other"] += 1
+            if shutdown and self.stop.is_set():
+                # Cancellation can leave a reply or marker in flight. Record
+                # it without triggering more flow control or ending reception.
+                continue
             raise Interrupted(f"Unexpected traffic on {side}. Check isolation, mapping and echoes.")
         if diagnostic:
             raise Interrupted("No complete diagnostic reply on A. Check power, CAN1 and firmware v1.")
-        self.check_stop()
+        if not shutdown:
+            self.check_stop()
 
-    def read_snapshot(self, name, before):
-        self.stage = name + (" before" if before else " after")
+    def read_snapshot(self, stage, before=True):
+        self.stage = stage
         # Keep state requests closest to the stream for a precise ingress count.
         replies = {service: query(service, self.send, lambda: self.listen(0.75, diagnostic=True))
                    for service in ((3, 2) if before else (2, 3))}
-        current = snapshot(self.stage, replies[2], replies[3])
+        current = snapshot(stage, replies[2], replies[3])
         history = self.result["snapshots"]
         previous = history[-1] if history else None
         history.append(current)
-        if previous:
-            if (current["uptime_ms"] <= previous["uptime_ms"] or
-                    any(current[k] != previous[k] for k in ("revision", "starts", "reset_flags",
-                                                           "mask", "mode"))):
-                raise Failure("Filter restarted, uptime stalled or configuration changed.")
-            for key in ("rx_errors", "send_errors", "can_errors", "overflows"):
-                if current[key] != previous[key]:
+        stable = ("revision", "starts", "reset_flags", "mask", "mode", "loaded", "save_result", "sequence")
+        if previous and (current["uptime_ms"] <= previous["uptime_ms"] or
+                         any(current[k] != previous[k] for k in stable)):
+            raise Failure("Filter restarted, uptime stalled or configuration changed.")
+        for key in ("rx_errors", "send_errors", "can_errors", "overflows"):
+            if current[key]:
+                if previous:
                     raise Failure(f"Filter counter changed during the test ({key}).")
-        # See configuration.h and operating_state.h. Only known feature bits,
-        # a compatible mode, OK/EMPTY/RECOVERED storage and no pending save.
-        expected_mode = 2 if current["mask"] & 0x10 else 1
-        if (current["mode"] != expected_mode or current["mask"] & ~0x7C
-                or current["loaded"] not in (0, 1, 11)
-                or current["save_result"] == 0x81 or current["blocked"]):
-            raise Interrupted("Filter is not ready. Check operating mode, storage and watchdog.")
+                raise Interrupted(f"Filter already reports errors at startup ({key}).")
+        target = self.result["startup"]
+        if current["revision"] != target["expected_revision"]:
+            raise Interrupted("Filter revision differs from the expected build.")
+        expected_mask = target["expected_mask"]
+        expected_mode = 2 if expected_mask & 0x10 else 1
+        if current["mask"] != expected_mask or expected_mask & ~0x7C or current["mode"] != expected_mode:
+            raise Interrupted("Filter feature mask or operating mode differs from the intended setup.")
+        # Health reports the retained count at entry, even after the firmware
+        # clears the underlying streak. Cold starts can include software resets.
+        if current["reset_flags"] & 0x18:  # IWDG or WWDG
+            raise Interrupted("Watchdog reset flag present at startup. Investigate before testing.")
+        if not 1 <= current["starts"] < 10 or current["blocked"]:
+            raise Interrupted("Filter is not ready. Check the boot count and watchdog blockers.")
+        if current["can1"] != 2 or current["can2"] != 2:  # HAL_CAN_STATE_LISTENING
+            raise Interrupted("Both filter CAN controllers must be listening.")
+        # OK/EMPTY/RECOVERED load and OK/NONE/TEMPORARY last request.
+        if current["loaded"] not in (0, 1, 11) or current["save_result"] not in (0, 0x80, 0x83):
+            raise Interrupted("Check configuration storage and the last save result.")
         return current
+
+    def verify_startup(self):
+        startup = self.result["startup"]
+        try:
+            self.listen(0.25)
+            first = previous = self.read_snapshot("Startup 0 s")
+            start = self.link.now()
+            for second in range(STARTUP_SECONDS + 1):
+                # Keep receiving on both ports between samples. Never turn a
+                # suspended host's missed observations into a diagnostic burst.
+                self.stage = "Startup"
+                self.listen(start + second - self.link.now())
+                if self.link.now() - start >= second + 1:
+                    raise Interrupted("Gap in startup monitoring. Repeat with the host awake.")
+                startup["elapsed_s"] = second
+                if second and second % 10 == 0:
+                    current = self.read_snapshot(f"Startup {second} s")
+                    # Health and state each use one request and one flow control.
+                    ingress = (current["received"] - previous["received"]) & 0xFFFFFFFF
+                    if ingress != 4:
+                        raise Interrupted("Unexpected filter RX count during startup.")
+                    # Allow one second for sampling and clock differences.
+                    advance = current["uptime_ms"] - first["uptime_ms"]
+                    if abs(advance - (self.link.now() - start) * 1000) > 1000:
+                        raise Interrupted("Filter uptime did not track the startup observation.")
+                    previous = current
+                if self.progress:
+                    self.progress("Startup", second, STARTUP_SECONDS)
+                self.check_stop()
+            if previous["uptime_ms"] < STARTUP_SECONDS * 1000:
+                raise Interrupted("Filter uptime is too short for startup verification.")
+            # After 120 s of healthy operation normal mode reports RESET. The
+            # legacy state service always reports PASSTHRU in passthrough.
+            if previous["crash_state"] != (0 if previous["mode"] == 1 else 2):
+                raise Interrupted("Unexpected firmware state after the 120-second checkpoint.")
+        except (Failure, Interrupted) as exc:
+            startup.update(verdict="FAIL" if isinstance(exc, Failure) else "INCONCLUSIVE", detail=str(exc))
+            raise
+        startup.update(verdict="PASS", detail="Expected build, configuration and healthy diagnostics verified.")
 
     def exercise(self, name, streams, expected):
         if not self.calibration:
-            before = self.read_snapshot(name, True)
+            before = self.read_snapshot(name + " before")
+            self.link.verify_connected()
         self.stage = name
         sent = 0
         for number in range(max(s.stream.count for s in streams.values())):
@@ -136,7 +194,7 @@ class Runner:
                 raise Interrupted("Three consecutive frames are unconfirmed. Check wiring and ACK.")
         self.listen(1.0, streams)
         if not self.calibration:
-            after = self.read_snapshot(name, False)
+            after = self.read_snapshot(name + " after", before=False)
             # Initial state flow control and final state request count as RX.
             ingress = (after["received"] - before["received"]) & 0xFFFFFFFF
             if ingress != sent + 2:
@@ -147,7 +205,10 @@ class Runner:
             raise Interrupted("Missing reception. Independent capture is needed to locate the loss.")
 
     def execute(self):
-        self.listen(0.25)
+        if self.calibration:
+            self.listen(0.25)
+        else:
+            self.verify_startup()
         for name, group in (CALIBRATION if self.calibration else FORWARDING).items():
             streams = {s.source: Measurements(s) for s in group}
             expected = sum(s.count for s in group)

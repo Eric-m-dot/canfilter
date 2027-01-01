@@ -35,7 +35,7 @@ The [custom board study](phase5.md) is separate from Phase 4. The [switching stu
 
 ## Phase 4 preparation
 
-The [Python app](bench-app.md) covers calibration and S1–S3 using two CANable adapters. Run `python -B tests/test_bench.py` for offline application regressions. The main host suite includes them and replays the app's synthetic submissions through the compiled C gateway in normal and passthrough modes. That comparison checks all 400 markers and the diagnostic replies. Physical USB compatibility, capture completeness and on-wire timing remain unverified.
+The [Python app](bench-app.md) covers calibration, 130 seconds of startup checks, S1–S3 and operator-confirmed shutdown using two CANable adapters. Run `python -B tests/test_bench.py` for offline application regressions. The main host suite includes them and replays the app's synthetic submissions through the compiled C gateway in normal and passthrough modes. That comparison checks all 400 markers and the diagnostic replies. Physical USB compatibility, capture completeness and on-wire timing remain unverified.
 
 The plan covers the firmware at `67ee912`. Record the exact commit and image hashes used for each build. The README flags conflicting power instructions in the legacy diagram. This phase has made no changes to firmware, signing, configuration, target MCU or bootstub. Hardware timing markers, a verified board pinout, a suitable bench fixture and independent traces are still required. Keep completed records, scope files, flash backups and captures outside Git.
 

@@ -1,12 +1,13 @@
 """Desktop front end. All adapter and report work stays off Tk's event loop."""
 from pathlib import Path
 from queue import Empty, SimpleQueue
+import signal
 from threading import Event, Thread
 import tkinter as tk
 from tkinter import messagebox, ttk
 import webbrowser
 
-from .app import Config, discover, run
+from .app import Config, parse_mask, worker
 
 
 MODES = {
@@ -17,7 +18,7 @@ MODES = {
 TOPOLOGY = {
     "simulate": "Virtual traffic only. No USB devices are opened. Try a fault to check the report.",
     "calibrate": "One terminated cable between A and B. Disconnect the filter. Test each direction.",
-    "run": "Separate buses. A connects to CAN1 and B to CAN2. Do not join the CAN pairs.",
+    "run": "Keep filter power OFF until prompted. Connect A to CAN1 and B to CAN2 on separate buses.",
 }
 SCENARIOS = {
     "Clean forwarding": "pass", "Missing frame": "drop", "Duplicate frame": "duplicate",
@@ -26,20 +27,6 @@ SCENARIOS = {
 BACKENDS = {"SLCAN (serial port)": "slcan", "candleLight (gs_usb)": "gs_usb"}
 INK, MUTED, TEAL = "#15354a", "#435d6c", "#006b61"
 COLORS = {"PASS": TEAL, "FAIL": "#ae2828", "INCONCLUSIVE": "#875000"}
-
-
-def _worker(events, stop, config=None, backend=None):
-    """The worker never calls Tk, including when discovery fails or a run stops."""
-    try:
-        if config is None:
-            events.put(("devices", discover(backend)))
-        else:
-            def progress(name, sent, expected):
-                events.put(("progress", (name, sent, expected)))
-
-            events.put(("done", run(config, stop=stop, progress=progress)))
-    except Exception as exc:
-        events.put(("error", str(exc) or type(exc).__name__))
 
 
 class BenchWindow:
@@ -56,6 +43,8 @@ class BenchWindow:
         self.scenario = tk.StringVar(value=next(iter(SCENARIOS)))
         self.a, self.b = tk.StringVar(), tk.StringVar()
         self.confirmed = tk.BooleanVar(value=False)
+        self.revision, self.mask = tk.StringVar(), tk.StringVar(value="0x0064")
+        self.power_phase = self.confirmation = None
 
         style = ttk.Style(root)
         style.theme_use("clam")
@@ -110,11 +99,20 @@ class BenchWindow:
             widget.grid(row=1, column=col, sticky="ew", padx=(0, 10))
         self.refresh = ttk.Button(self.live, text="Refresh", command=self._discover)
         self.refresh.grid(row=1, column=3)
-        self.check = ttk.Checkbutton(self.live, variable=self.confirmed, command=self._ready,
-                                     text="I verified the isolated bench wiring. No vehicle or live ECUs are connected.")
-        self.check.grid(row=2, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        self.identity = ttk.Frame(self.live)
+        self.identity.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(10, 0))
+        ttk.Label(self.identity, text="Build revision (8 hex digits)").pack(side="left")
+        self.build = ttk.Entry(self.identity, textvariable=self.revision, width=12)
+        self.build.pack(side="left", padx=(6, 16))
+        ttk.Label(self.identity, text="Expected mask").pack(side="left")
+        self.features = ttk.Entry(self.identity, textvariable=self.mask, width=9)
+        self.features.pack(side="left", padx=(6, 12))
+        self.mode_hint = ttk.Label(self.identity, foreground=MUTED)
+        self.mode_hint.pack(side="left")
+        self.check = ttk.Checkbutton(self.live, variable=self.confirmed, command=self._ready)
+        self.check.grid(row=3, column=0, columnspan=4, sticky="w", pady=(10, 0))
         self.driver.bind("<<ComboboxSelected>>", self._reset_devices)
-        for var in (self.a, self.b):
+        for var in (self.a, self.b, self.revision, self.mask):
             var.trace_add("write", self._disarm)
 
         actions = ttk.Frame(body)
@@ -123,6 +121,7 @@ class BenchWindow:
         self.start.pack(side="left")
         self.cancel = ttk.Button(actions, text="Stop", state="disabled", command=self._stop)
         self.cancel.pack(side="left", padx=(8, 14))
+        self.confirm_power = ttk.Button(actions, style="Go.TButton", command=self._confirm_power)
         self.bar = ttk.Progressbar(actions)
         self.bar.pack(side="left", fill="x", expand=True)
         self.status = ttk.Label(body, font=("Segoe UI", 11, "bold"))
@@ -158,6 +157,16 @@ class BenchWindow:
         a, b = self.a.get().strip(), self.b.get().strip()
         ready = self.mode.get() == "simulate" or (
             self.confirmed.get() and a and b and a.casefold() != b.casefold())
+        if self.mode.get() == "run":
+            try:
+                mask = parse_mask(self.mask.get().strip())
+                hint = "Passthrough" if mask & 0x10 else "Normal"
+                if mask & ~0x7C:
+                    hint = "Invalid mask"
+            except ValueError:
+                hint = "Invalid mask"
+            self.mode_hint.configure(text=hint)
+            ready = ready and self.revision.get().strip()
         self.start.configure(state="normal" if ready and not self.busy else "disabled")
 
     def _disarm(self, *_):
@@ -190,6 +199,12 @@ class BenchWindow:
         else:
             self.virtual.grid_remove()
             self.live.grid()
+            if mode == "run":
+                self.identity.grid()
+                self.check.configure(text="I verified isolated wiring and supply limits. Filter OFF. No vehicle or live ECUs.")
+            else:
+                self.identity.grid_remove()
+                self.check.configure(text="I verified the isolated cable. No filter, vehicle or live ECUs are connected.")
             self._reset_devices()
         self.root.update_idletasks()
         self.root.minsize(max(690, self.root.winfo_reqwidth()), self.root.winfo_reqheight())
@@ -202,7 +217,7 @@ class BenchWindow:
 
     def _busy(self, busy):
         self.busy = busy
-        for widget in (*self.radios, self.refresh, self.check, *self.ports):
+        for widget in (*self.radios, self.refresh, self.check, self.build, self.features, *self.ports):
             widget.configure(state="disabled" if busy else "normal")
         for widget in (self.driver, self.fault):
             widget.configure(state="disabled" if busy else "readonly")
@@ -213,7 +228,7 @@ class BenchWindow:
         self._busy(True)
         self.stop.clear()
         self.note.configure(text="")
-        Thread(target=_worker, args=(self.events, self.stop), kwargs=kwargs).start()
+        Thread(target=worker, args=(self.events, self.stop), kwargs=kwargs).start()
         self.root.after(50, self._poll)
 
     def _discover(self):
@@ -228,6 +243,8 @@ class BenchWindow:
         try:
             config = Config(mode=mode, backend=BACKENDS[self.backend.get()], a=self.a.get().strip(),
                             b=self.b.get().strip(), confirmed=self.confirmed.get(),
+                            expected_revision=self.revision.get().strip() if mode == "run" else "",
+                            expected_mask=parse_mask(self.mask.get().strip()) if mode == "run" else 0x0064,
                             scenario=SCENARIOS[self.scenario.get()] if mode == "simulate" else "pass")
         except ValueError as exc:
             self._disarm()
@@ -238,9 +255,37 @@ class BenchWindow:
         self._dispatch(config=config)
 
     def _stop(self):
+        if self.power_phase in ("off", "closing"):
+            return
         self.stop.set()
+        self.confirm_power.pack_forget()
         self.cancel.configure(state="disabled")
         self.status.configure(text="Stopping and waiting for cleanup…")
+        self.note.configure(text="")
+
+    def _request_power(self, phase, message, confirmation):
+        if phase == "on" and self.stop.is_set():
+            return
+        self.power_phase, self.confirmation = phase, confirmation
+        if phase == "off":
+            self.cancel.configure(state="disabled")
+        self.diagram.configure(text="Keep both CANables connected. Leave the USB session open until power is off.")
+        self.status.configure(text=f"Confirm filter power {phase.upper()}", foreground=COLORS["INCONCLUSIVE"])
+        self.note.configure(text=message)
+        self.confirm_power.configure(text=f"Filter is {phase.upper()}")
+        # Separate locations keep a second click on ON from accepting OFF.
+        self.confirm_power.pack(side="left" if phase == "on" else "right", before=self.bar, padx=(0, 10))
+
+    def _confirm_power(self):
+        if self.confirmation is None:
+            return
+        phase, confirmation = self.power_phase, self.confirmation
+        self.power_phase = "closing" if phase == "off" else None
+        self.confirmation = None
+        self.confirm_power.pack_forget()
+        self.status.configure(text="Checking startup…" if phase == "on" else "Closing adapters…", foreground=INK)
+        self.note.configure(text="")
+        confirmation.set()
 
     def close(self):
         if self.busy:
@@ -256,13 +301,19 @@ class BenchWindow:
             except Empty:
                 self.root.after(50, self._poll)
                 return
+            if kind == "power":
+                self._request_power(*data)
+                continue
             if kind == "progress":
                 if not self.stop.is_set():
                     name, sent, expected = data
                     self.bar.configure(maximum=max(1, expected), value=sent)
-                    self.status.configure(text=f"{name}    {sent} of {expected} sent")
+                    unit = "seconds" if name == "Startup" else "sent"
+                    self.status.configure(text=f"{name}    {sent} of {expected} {unit}")
                 continue
             self.cancel.configure(state="disabled")
+            self.power_phase = self.confirmation = None
+            self.diagram.configure(text=TOPOLOGY[self.mode.get()])
             self._busy(False)
             if self.closing:
                 self.root.destroy()
@@ -285,7 +336,9 @@ class BenchWindow:
         verdict = result["verdict"]
         self.status.configure(text=f"Last {MODES[result['mode']].lower()}     /     {verdict}",
                               foreground=COLORS.get(verdict, INK))
-        self.note.configure(text=result["reason"] or "Select a case for details or open the full report.")
+        startup = result.get("startup")
+        prefix = f'Startup {startup["verdict"]} · {startup["elapsed_s"]} s. ' if startup else ""
+        self.note.configure(text=prefix + result["reason"])
         for index, case in enumerate(self.cases):
             values = [case[k] for k in ("name", "expected", "sent", "matched", "verdict")]
             self.table.insert("", "end", iid=str(index), values=values, tags=(case["verdict"],))
@@ -305,5 +358,21 @@ class BenchWindow:
 
 def launch():
     root = tk.Tk()
-    BenchWindow(root)
-    root.mainloop()
+    window = BenchWindow(root)
+    interrupted = Event()
+
+    def handle_interrupt():
+        if interrupted.is_set():
+            interrupted.clear()
+            window.close()
+            if not window.busy:
+                return
+        root.after(100, handle_interrupt)
+
+    # A console Ctrl+C follows the same deferred close as the title bar.
+    previous = signal.signal(signal.SIGINT, lambda *_: interrupted.set())
+    try:
+        handle_interrupt()
+        root.mainloop()
+    finally:
+        signal.signal(signal.SIGINT, previous)

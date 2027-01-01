@@ -2,7 +2,7 @@
 
 **All hardware cases are pending.** Complete the [first session](bench.md) first. Use a new private [run sheet](bench-run-template.md) for each distinct setup or image. The scope is isolated lab testing of the existing filter. Assume communication can stop during reset or power loss.
 
-The [two-CANable app](bench-app.md) automates the first session's calibration and S1–S3 forwarding screen. Its host timestamps and USB observations alone cannot establish the measurement evidence below.
+The [two-CANable app](bench-app.md) automates the first session's calibration, 130-second startup verification and S1–S3 forwarding screen. It keeps the adapters open until the operator confirms power-off. Its host timestamps and USB observations alone cannot establish the measurement evidence below.
 
 ## Measurement rules
 

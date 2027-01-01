@@ -25,7 +25,7 @@ Record PASS, FAIL, BLOCKED, INCONCLUSIVE or NOT RUN. Use one row per trial if ou
 
 | ID | Case | Status | Evidence file or reason |
 | --- | --- | --- | --- |
-| Setup | Power, calibration, termination, identity and quiet boot | NOT RUN | |
+| Setup | Power, calibration, termination, expected revision and mask, 130-second startup verdict | NOT RUN | |
 | S1 | A to B, 100 numbered frames | NOT RUN | |
 | S2 | B to A, 100 numbered frames | NOT RUN | |
 | S3 | Both directions, 100 each | NOT RUN | |
@@ -40,7 +40,7 @@ Record PASS, FAIL, BLOCKED, INCONCLUSIVE or NOT RUN. Use one row per trial if ou
 | V4 | CAN faults, stale heartbeat, retained starts and recovery | NOT RUN | |
 | V5 | Save admission, migration, rollover, timing and FIFO collision | NOT RUN | |
 | V6 | Interrupted writes, mirror repair and compatible updates | NOT RUN | |
-| Close | Baseline restored, sources off, evidence preserved | NOT RUN | |
+| Close | Test senders stopped, filter power removed before adapter release, evidence preserved | NOT RUN | |
 
 ## Trial detail
 
