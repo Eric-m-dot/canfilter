@@ -7,7 +7,7 @@ from threading import Event, Thread
 import time
 
 from .app import Config, discover, parse_mask, run, worker
-from .protocol import SCENARIOS
+from .protocol import MASK_HELP, NORMAL_MASK, SCENARIOS
 
 
 def _confirm_power(phase, message, confirmation, stop):
@@ -89,8 +89,9 @@ def main():
         if mode == "run":
             cmd.add_argument("--revision", required=True, dest="expected_revision",
                              help="first eight hex digits of the installed release commit")
-            cmd.add_argument("--mask", default=0x0064, type=parse_mask, dest="expected_mask",
-                             help="expected hexadecimal feature mask (default 0x0064)")
+    for cmd in (sim, commands.choices["run"]):
+        cmd.add_argument("--mask", default=NORMAL_MASK, type=parse_mask, dest="expected_mask",
+                         help=f"Expected profile only. {MASK_HELP}. Default 0x{NORMAL_MASK:04X}.")
     args = parser.parse_args()
     if args.mode in (None, "gui"):
         from .gui import launch

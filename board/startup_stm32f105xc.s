@@ -59,8 +59,8 @@ defined in linker script */
   .weak Reset_Handler
   .type Reset_Handler, %function
 Reset_Handler:
+  cpsid i                 /* Mask interrupts across image handoff */
   ldr   sp, =_estack       /* set stack pointer */
-  bl __initialize_hardware_early
 
 /* Copy the data segment initializers from flash to SRAM */
   ldr r0, =_sdata
@@ -92,6 +92,9 @@ FillZerobss:
 LoopFillZerobss:
   cmp r2, r4
   bcc FillZerobss
+  /* Run C hooks only after .data and .bss are valid. The retained words
+     are reserved outside both regions by the linker script. */
+  bl __initialize_hardware_early
 /* Call the clock system intitialization function.*/
   bl  SystemInit
 /* Call static constructors */

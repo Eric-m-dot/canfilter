@@ -1,14 +1,16 @@
 """Deterministic loopback model for testing the bench software without hardware."""
 from collections import deque
 from dataclasses import replace
-from struct import pack_into
+from struct import pack, pack_into
 
-from .protocol import FLOW, OPPOSITE, REQUEST, RESPONSE, STATUS, Frame
+from .protocol import (FLOW, HEALTH_VERSION, MASK_MODES, NORMAL_MASK, OPPOSITE,
+                       REQUEST, RESPONSE, SAVE_TEMPORARY, STATUS, STOCK_MIRROR_MASK, Frame)
 
 
 class Simulator:
-    def __init__(self, scenario="pass"):
+    def __init__(self, scenario="pass", *, mask=NORMAL_MASK):
         self.scenario = scenario
+        self.mask = mask
         self.clock = 0.0
         self.events = deque()
         self.received = 0
@@ -36,15 +38,21 @@ class Simulator:
     def state(self):
         state = bytearray(60)
         state[0] = 1
-        state[1] = int(self.clock < 120)  # Healthy normal-mode checkpoint.
-        pack_into("<H", state, 2, 0x64)
-        pack_into("<I", state, 8, int(1000 * self.clock))
+        state[1] = int(self.clock < 120) if MASK_MODES[self.mask] == 1 else 2
+        pack_into("<H", state, 2, self.mask)
+        # The temporary selection was made during the simulated quiet setup interval.
+        uptime = self.clock + (2 if self.mask == STOCK_MIRROR_MASK else 0)
+        pack_into("<I", state, 8, int(1000 * uptime))
         pack_into("<I", state, 36, self.received)
         state[56:58] = bytes([2, 2])  # HAL_CAN_STATE_LISTENING
         return bytes(state)
 
     def health(self):
-        return bytes.fromhex("010001010180000064000000")
+        temporary = self.mask == STOCK_MIRROR_MASK
+        loaded = 1 if self.mask == NORMAL_MASK or temporary else 0
+        return pack("<8BHH", HEALTH_VERSION, 0, 1, MASK_MODES[self.mask], loaded,
+                    SAVE_TEMPORARY if temporary else 0x80, int(temporary), 0,
+                    self.mask, self.mask if temporary else 0)
 
     def diagnostic(self, data):
         if data == FLOW:
@@ -55,7 +63,8 @@ class Simulator:
         else:
             payload = self.state() if data[1] == 2 else self.health()
             self.remaining = payload[6:]
-            self.queue("A", Frame(STATUS, bytes(8)))
+            if MASK_MODES[self.mask] == 1:
+                self.queue("A", Frame(STATUS, bytes(8)))
             # Allow one simulated main-loop interval for the first response.
             self.queue("A", Frame(RESPONSE, bytes([0x10, len(payload)]) + payload[:6]), 0.005)
 

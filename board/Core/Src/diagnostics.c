@@ -37,8 +37,14 @@ size_t diagnostic_reply(const DiagnosticSnapshot *s, uint8_t service,
 {
   if (!capacity) return 0;
   switch (service) {
-    case 0:
-      return read_log(out, capacity);
+    case 0: {
+      size_t bytes = read_log(out, capacity);
+      if (bytes) return bytes;
+      /* A zero-length reply suppresses transmission. Reserve a single NUL
+         for an empty text log so clients can distinguish it from a timeout. */
+      out[0] = 0;
+      return 1;
+    }
     case 1:
       if (!signature || capacity < DIAGNOSTIC_SIGNATURE_BYTES) return 0;
       memcpy(out, signature, DIAGNOSTIC_SIGNATURE_BYTES);
@@ -67,7 +73,7 @@ size_t diagnostic_reply(const DiagnosticSnapshot *s, uint8_t service,
       return DIAGNOSTIC_STATE_BYTES;
     case 3:
       if (capacity < DIAGNOSTIC_HEALTH_BYTES) return 0;
-      out[0] = 1;
+      out[0] = DIAGNOSTIC_HEALTH_VERSION;
       out[1] = s->boot_flags;
       out[2] = s->boot_count;
       out[3] = (uint8_t)s->operation.mode;

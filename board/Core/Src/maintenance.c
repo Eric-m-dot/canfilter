@@ -7,7 +7,8 @@ bool maintenance_begin(volatile Operation *op, uint32_t now, bool healthy, bool 
   bool eligible = ongoing || op->mode == STATE_NORMAL || op->mode == STATE_PASSTHROUGH;
   if (!eligible || !healthy || !bench_window(op, now) ||
       now - op->request_ms >= MAINTENANCE_REQUEST_MS ||
-      !configuration_valid(op->requested) || (!ongoing && !idle)) {
+      !persistent_profile(op->requested) ||
+      (!ongoing && !idle)) {
     if (ongoing) op->mode = selected_mode(op->features);
     op->result = SAVE_DENIED;
     return false;

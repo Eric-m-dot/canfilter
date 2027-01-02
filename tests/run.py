@@ -12,6 +12,7 @@ CORE = BOARD / 'Core'
 TESTS = ROOT / 'tests'
 GATEWAY = ['watchdog', 'operating_state', 'maintenance', 'control', 'isotp', 'can_queue', 'diagnostics']
 CASES = {
+    'startup': [],
     'watchdog': ['watchdog'],
     'configuration': ['configuration'],
     'control': ['control'],
@@ -19,6 +20,9 @@ CASES = {
     'maintenance': ['configuration', 'maintenance', 'operating_state'],
     'transport': ['isotp', 'can_queue', 'diagnostics'],
     'gateway': GATEWAY,
+    'stock_acc': GATEWAY,
+    'filter': GATEWAY,
+    'stock_mirror': GATEWAY,
     'saturation': GATEWAY,
     'faults': GATEWAY,
 }
@@ -44,7 +48,7 @@ def compiler():
     return 'cl'
 
 
-def build(cc, directory, name, modules, debug):
+def build(cc, directory, name, modules, debug, *, reference_acc=False):
     """Build one native executable, never targeting the physical CAN buses."""
     msvc = Path(cc).stem.lower() == 'cl'
     exe = Path(directory) / (name + ('.exe' if os.name == 'nt' else ''))
@@ -54,6 +58,8 @@ def build(cc, directory, name, modules, debug):
               '-o', str(exe)])
     if debug:
         flags.append('-DDEBUG=1')
+    if reference_acc:
+        flags.extend(['-DCANFILTER_HOST_BUILD', '-DCANFILTER_ACC_REFERENCE'])
     if 'configuration' in modules:
         flags.append('-DCONFIGURATION_HOST_TEST')
     sources = [CORE / 'Src' / (module + '.c') for module in modules]
@@ -70,8 +76,15 @@ def run():
             for name, modules in CASES.items():
                 exe = build(cc, tmp, 'test_' + name, modules, debug)
                 subprocess.run([exe], cwd=tmp, check=True)
-            exe = build(cc, tmp, 'replay_gateway', GATEWAY, debug)
-            subprocess.run([sys.executable, TESTS / 'test_replay.py', exe], cwd=tmp, check=True)
+            for reference in (False, True):
+                print('Historical ACC reference (host only)' if reference else 'Phase 4 radar profiles', flush=True)
+                if reference:
+                    for name in ('gateway', 'maintenance'):
+                        exe = build(cc, tmp, 'test_' + name, CASES[name], debug, reference_acc=True)
+                        subprocess.run([exe], cwd=tmp, check=True)
+                exe = build(cc, tmp, 'replay_gateway', GATEWAY, debug, reference_acc=reference)
+                args = ['--reference-acc'] if reference else []
+                subprocess.run([sys.executable, '-B', TESTS / 'test_replay.py', exe, *args], cwd=tmp, check=True)
     for test in ['test_capture.py', 'test_tools.py', 'test_bench.py']:
         subprocess.run([sys.executable, TESTS / test], check=True)
 

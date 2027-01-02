@@ -95,7 +95,7 @@ def replay(args, worker=None):
 def arguments(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', type=Path, help='ingress only, candump -L text or .csv')
-    parser.add_argument('--mode', choices=['normal', 'passthrough'], default='normal')
+    parser.add_argument('--mode', choices=['normal', 'stock', 'passthrough', 'stock-mirror'], default='normal')
     parser.add_argument('--interfaces', nargs=2, metavar=('VEHICLE', 'RADAR'),
                         default=DEFAULT_INTERFACES, help='interface names in bus order')
     parser.add_argument('--start-ms', type=int, default=0, help='initial HAL tick, default 0')

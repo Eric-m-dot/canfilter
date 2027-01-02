@@ -9,6 +9,7 @@ from panda import Panda
 __version__ = '0.0.1'
 
 BASEDIR = os.path.join(os.path.dirname(os.path.realpath(__file__)), "../")
+# Kept for callers that import the legacy path. Updates require an explicit image.
 DEFAULT_FW_FN = os.path.join(BASEDIR, "board", "build", "CanFilter.bin.signed")
 
 CAN_FILTER_ISOTP_RX = 0x2A1
@@ -21,6 +22,16 @@ FEATURE_FAKELEAD  = 8
 FEATURE_PASSTHRU  = 16
 FEATURE_MIRROR_MSG = 32
 FEATURE_SET_DISTANCE= 64
+
+HEALTH_VERSION = 3
+FILTER_PROFILE = FEATURE_MIRROR_MSG | FEATURE_SET_DISTANCE
+STOCK_MIRROR_PROFILE = 0x00B0  # Exact temporary profile, never a saved feature bit.
+PROFILE_MODES = {
+  FILTER_PROFILE: 'NORMAL',
+  0: 'NORMAL',
+  FEATURE_PASSTHRU: 'PASSTHROUGH',
+  STOCK_MIRROR_PROFILE: 'STOCK_MIRROR',
+}
 
 def panda_isotp_send(pd, addr, dat, bus, recvaddr=None, subaddr=None):
   return isotp_send(pd, dat, addr, bus, recvaddr, subaddr)
@@ -69,34 +80,43 @@ class FilterHandle(object):
 
 
 class CanFilter(object):
-  @staticmethod
-  def reset(panda, enter_bootstub=False, enter_bootloader=False):
-    print(f"reset: bootstub {enter_bootstub}, bootloader {enter_bootloader}")
-    panda.set_safety_mode(Panda.SAFETY_ALLOUTPUT, True)
-    if enter_bootloader:
-      panda.can_send(CAN_FILTER_ADDR_MAGIC, b"\xce\xfa\xad\xde\x1e\x0b\xb0\x02", 0)
-    else:
-      if enter_bootstub:
-        panda.can_send(CAN_FILTER_ADDR_MAGIC, b"\xce\xfa\xad\xde\x1e\x0b\xb0\x0a", 0)
-      else:
-        # reset only
-        panda.can_send(CAN_FILTER_ADDR_MAGIC, b"\xce\xfa\xad\xde\x1e\x0b\xb0\x01", 0)
+  """Isolated bench client. All operations use the adapter's existing permissions."""
 
   @staticmethod
-  def flash(panda, fw=None):
+  def reset(panda, enter_bootstub=False, enter_bootloader=False):
+    """Submit a reset request. This protocol has no reset acknowledgement."""
+    if enter_bootstub and enter_bootloader:
+      raise ValueError("Choose only one reset target")
+    if enter_bootloader:
+      target, command = "recovery loader", 0x02
+    elif enter_bootstub:
+      target, command = "CAN loader", 0x0a
+    else:
+      target, command = "application", 0x01
+    panda.can_send(CAN_FILTER_ADDR_MAGIC, b"\xce\xfa\xad\xde\x1e\x0b\xb0" + bytes([command]), 0)
+    print(f"Reset request submitted for the {target}. Reset unconfirmed. Verify startup on the isolated bench.")
+
+  @staticmethod
+  def load_firmware(fw):
+    """Check the container size and return the exact bytes to transfer."""
     # The installed loader may predate the two-page reservation. Reject a
     # malformed or oversized transfer before resetting or unlocking the board.
-    with open(DEFAULT_FW_FN if fw is None else fw, "rb") as image:
-      code = image.read(32768)
+    if fw is None:
+      raise ValueError("An explicit firmware image is required")
+    if isinstance(fw, bytes):
+      code = fw
+    else:
+      with open(os.fspath(fw), "rb") as image:
+        code = image.read(32768)
     if (len(code) < 16 + 128 or len(code) >= 32768 or len(code) % 4 or
         struct.unpack_from("<I", code)[0] != len(code) - 128):
       raise ValueError("Invalid signed image length for the STM32F105 CAN loader")
+    return code
 
-    # set heartbeat_engaged=True, all controls_allowed will be set to false in 3 seconds
-    panda.send_heartbeat(True)
-
-    # set alloutput, disble heartbeat
-    panda.set_safety_mode(Panda.SAFETY_ALLOUTPUT, True)
+  @staticmethod
+  def flash(panda, fw):
+    """Transfer an explicit image path or preloaded image bytes."""
+    code = CanFilter.load_firmware(fw)
 
     CanFilter.reset(panda, enter_bootstub=True)
     time.sleep(0.5)
@@ -128,37 +148,34 @@ class CanFilter(object):
     sys.stdout.write("\rflash: 100%\n")
 
     # reset
-    print("flash: resetting")
     try:
       handle.controlWrite(Panda.REQUEST_IN, 0xd8, 0, 0, b'', timeout=2)
-    except Exception:
-      pass
+    except TimeoutError:
+      # The loader may restart before returning an acknowledgement.
+      print("No reply to the reset request.")
+    print("Reset unconfirmed. Verify application startup on the isolated bench.")
 
   @staticmethod
-  def get_signature_from_firmware():
-    f = open(DEFAULT_FW_FN, 'rb')
-    f.seek(-128, 2)  # Seek from end of file
-    return f.read(128)
+  def get_signature_from_firmware(fw):
+    return CanFilter.load_firmware(fw)[-128:]
 
   @staticmethod
   def get_log(panda):
     ch = FilterHandle(panda)
     dat = b'\x00'
-    panda.set_safety_mode(Panda.SAFETY_ALLOUTPUT, True)
-    return ch.transact(dat)
+    data = ch.transact(dat)
+    return b'' if data == b'\x00' else data
 
   @staticmethod
   def get_signature(panda):
     ch = FilterHandle(panda)
     dat = b'\x01'
-    panda.set_safety_mode(Panda.SAFETY_ALLOUTPUT, True)
     return ch.transact(dat)
 
   @staticmethod
   def get_state(panda):
     ch = FilterHandle(panda)
     dat = b'\x02'
-    panda.set_safety_mode(Panda.SAFETY_ALLOUTPUT, True)
     st = ch.transact(dat)
     fmt = [
       ('B', 'cfg_version'),
@@ -189,6 +206,8 @@ class CanFilter(object):
     f = '<'
     for x in fmt:
       f = f + x[0]
+    if len(st) != struct.calcsize(f):
+      raise ValueError("Invalid CAN filter state length")
     r = struct.unpack(f, st)
 
     i = 0
@@ -207,6 +226,8 @@ class CanFilter(object):
           ]
 
           d[x[1]] = {}
+          if r[i] == STOCK_MIRROR_PROFILE:
+            d[x[1]]["STOCKMIRROR"] = True
           for f in fl:
             if (f[0] & r[i]) != 0:
               d[x[1]][f[1]] = True
@@ -223,16 +244,17 @@ class CanFilter(object):
   def get_health(panda):
     """Read the Phase 1 diagnostic extension without changing legacy get_state()."""
     data = FilterHandle(panda).transact(bytes([3]))
-    if len(data) != 12 or data[0] != 1:
+    if len(data) != 12 or data[0] not in (1, 2, HEALTH_VERSION):
       raise ValueError("Unsupported CAN filter health response")
     _, flags, count, mode, loaded, result, seq, blocked, active, requested = struct.unpack('<8BHH', data)
     causes = ('PIN', 'POWER', 'SOFTWARE', 'IWDG', 'WWDG', 'LOW_POWER')
-    states = ('INITIALIZING', 'NORMAL', 'PASSTHROUGH', 'MAINTENANCE', 'FAULT')
+    states = ('INITIALIZING', 'NORMAL', 'PASSTHROUGH', 'MAINTENANCE', 'FAULT', 'STOCK_MIRROR')
     codes = dict(enumerate(('OK', 'EMPTY', 'FULL', 'CORRUPT', 'INVALID', 'LAYOUT_ERROR',
                             'UNLOCK_ERROR', 'ERASE_ERROR', 'PROGRAM_ERROR', 'VERIFY_ERROR',
                             'LOCK_ERROR', 'RECOVERED', 'CONTEXT_ERROR')))
     codes.update({128: 'NONE', 129: 'PENDING', 130: 'DENIED', 131: 'TEMPORARY'})
     return {
+      'health_version': data[0],
       'reset_causes': [name for bit, name in enumerate(causes) if flags & (1 << bit)],
       'boot_count': count,
       'mode': states[mode] if mode < len(states) else 'UNKNOWN',
@@ -246,7 +268,22 @@ class CanFilter(object):
 
   @staticmethod
   def set_features(panda, features, save):
+    """Request one exact profile on an isolated bench. The firmware checks its quiet window."""
+    if type(features) is not int or features not in PROFILE_MODES:
+      raise ValueError("Choose a single FILTER, STOCK, PASSTHRU or STOCKMIRROR profile")
+    if type(save) not in (bool, int) or save not in (0, 1):
+      raise ValueError("Save must be 0 (temporary) or 1 (flash)")
+    if save and features == STOCK_MIRROR_PROFILE:
+      raise ValueError("STOCKMIRROR is temporary only")
+    initial = CanFilter.get_health(panda)
+    if initial['health_version'] != HEALTH_VERSION:
+      raise ValueError(f"Configuration requires firmware with health version {HEALTH_VERSION}")
+    if PROFILE_MODES.get(initial['active_features']) != initial['mode'] or initial['request_status'] == 'PENDING':
+      raise ValueError("Check the current feature mask, operating mode and pending save")
+    if save and initial['active_features'] == STOCK_MIRROR_PROFILE:
+      raise ValueError("Cannot save while STOCKMIRROR is active")
     v = struct.pack('>BH', save, features)
     d = b"\xce\xfa\xad\xde\x1f" + v
     panda.can_send(CAN_FILTER_ADDR_MAGIC, d, 0)
+    return initial['request_sequence']
 

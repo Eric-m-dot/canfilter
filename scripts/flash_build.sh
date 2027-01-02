@@ -1,27 +1,10 @@
-fileDir=$(dirname $0)
-fileName=$(basename $0)
-[ $fileDir == . ] && fileDir=$(pwd)
+#!/bin/sh
+set -eu
 
-[ "$fileDir" != "/data/canfilter/tests" ] && {
-  echo  "$fileName: please make sure this script is in /data/canfilter/tests"
-  exit 1
-}
-
-fwFile="$fileDir/../board/build/CanFilter.bin.signed"
-[ -f "$fwFile" ] || {
-  echo "$fileName: $fileDir/../board/build/CanFilter.bin.signed not exist"
+if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+  echo "Usage: $0 IMAGE  (existing firmware file, isolated bench only)" >&2
   exit 2
-}
-
-echo "stop comma service"
-if [ -f /EON ]; then
-  setprop ctl.stop comma
-else
-  sudo systemctl stop comma
 fi
 
-echo "start the car to power radar ..."
-sleep 5
-
-echo "flash"
-$fileDir/enter_canloader.py $fwFile
+script_dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+exec "${PYTHON:-python3}" "$script_dir/enter_canloader.py" -- "$1"

@@ -58,7 +58,7 @@ static bool fresh(sample_time *sample, uint32_t now, uint32_t limit)
   return sample->valid;
 }
 
-static bool inputs_fresh(uint32_t now)
+bool control_filter_ready(uint32_t now)
 {
   return fresh(&vehicle.speed, now, CONTROL_INPUT_TIMEOUT_MS) &&
          fresh(&vehicle.cruise, now, CONTROL_INPUT_TIMEOUT_MS) &&
@@ -72,6 +72,7 @@ static void observe(sample_time *sample, uint32_t now, bool valid)
   // Don't let the first good frame after a gap revive a pending command.
   if (!valid || !fresh(sample, now, CONTROL_INPUT_TIMEOUT_MS)) {
     commands.count = 0;
+    commands.direct.valid = false;
     vehicle.speed_lockout.valid = false;
   }
   sample->ms = now;
@@ -80,21 +81,24 @@ static void observe(sample_time *sample, uint32_t now, bool valid)
 
 void control_observe_vehicle(uint32_t id, const uint8_t *data, uint32_t dlc, uint32_t now)
 {
+  // These three Toyota messages carry an ID-specific checksum in byte 7.
+  // A bad sample retires any prior command even if the next sample is good.
+  const bool valid = dlc == 8U && data[7] == toyota_checksum(id, data, 8U);
   switch (id) {
     case 0xB4U:
-      observe(&vehicle.speed, now, dlc == 8U);
+      observe(&vehicle.speed, now, valid);
       if (vehicle.speed.valid) {
         vehicle.speed_centi_kph = (uint16_t)((data[5] << 8) | data[6]);
       }
       break;
     case 0x1D2U:
-      observe(&vehicle.cruise, now, dlc == 8U);
+      observe(&vehicle.cruise, now, valid);
       if (vehicle.cruise.valid) {
         vehicle.cruise_active = (data[0] & 0x20U) != 0U;
       }
       break;
     case 0x1D3U:
-      observe(&vehicle.lockout, now, dlc == 8U);
+      observe(&vehicle.lockout, now, valid);
       if (vehicle.lockout.valid) {
         vehicle.low_speed_lockout = (data[1] >> 5) & 3U;
       }
@@ -144,28 +148,81 @@ static void remove_expired(uint32_t now)
   }
 }
 
-static bool cancel_requested(const uint8_t data[8])
+static bool cancel_requested(const uint8_t *data)
 {
   return (data[3] & 0x01U) != 0U; // ACC_CONTROL.CANCEL_REQ, distinct from cut-in.
 }
 
-bool control_observe_direct(const uint8_t data[8], uint32_t now)
+static bool cancel_pending(void)
+{
+  return commands.count && cancel_requested(commands.queue[commands.head].data);
+}
+
+bool control_filter_stream_fresh(uint32_t now)
+{
+  if (!fresh(&commands.direct, now, CONTROL_ACC_TIMEOUT_MS) || !control_filter_ready(now)) {
+    commands.direct.valid = false;
+    return false;
+  }
+  return true;
+}
+
+filter_observation control_filter_observe_direct(const uint8_t data[8], uint32_t now)
+{
+  // The cancel is already on CAN1. Cruise engagement can change while
+  // sunnypilot keeps sending on the same schedule. Keep only the prior
+  // observation's timestamp. No acceleration payload is stored or replayed.
+  if (cancel_requested(data)) {
+    return control_filter_stream_fresh(now) ? FILTER_CONTINUE : FILTER_IDLE;
+  }
+  if (!control_filter_ready(now)) {
+    control_expire_commands();
+    return FILTER_IDLE;
+  }
+  commands.direct = (sample_time){.ms = now, .valid = true};
+  return FILTER_REFRESH;
+}
+
+bool control_radar_duplicate(const uint8_t data[8], uint32_t now)
+{
+  /* Never discard factory cancellation, malfunction, dirty radar or cut-in
+   * indications. Expire the old observation so it cannot resume on recovery. */
+  if (cancel_requested(data) || (data[2] & 0x0CU) || (data[3] & 0x02U)) {
+    control_expire_commands();
+    return false;
+  }
+  return control_filter_stream_fresh(now);
+}
+
+// Historical translated-command arbitration, excluded from target images.
+control_direct_result control_observe_direct(const uint8_t data[8], uint32_t now)
 {
   // A cancel was already delivered on the vehicle bus. Release both command
   // sources immediately, without opening another duplicate-suppression window.
+  if (cancel_requested(data)) {
+    control_expire_commands();
+    return CONTROL_DIRECT_CANCELLED;
+  }
+  remove_expired(now);
+  if (cancel_pending()) return CONTROL_CANCEL_PENDING;
   control_expire_commands();
-  if (cancel_requested(data)) return false;
   commands.direct.ms = now;
   commands.direct.valid = true;
-  return true;
+  return CONTROL_DIRECT_ACTIVE;
 }
 
 control_queue_result control_queue_acc(const uint8_t data[8], uint32_t now)
 {
-  if (fresh(&commands.direct, now, CONTROL_ACC_TIMEOUT_MS) || !inputs_fresh(now)) {
+  remove_expired(now);
+  // A fresh cancellation owns the queue until submission or expiry. Neither
+  // later non-cancels nor a full ring can postpone or evict it.
+  if (cancel_requested(data)) {
+    control_expire_commands();
+    if (!control_filter_ready(now)) return CONTROL_CANCEL_REJECTED;
+  } else if (cancel_pending() || fresh(&commands.direct, now, CONTROL_ACC_TIMEOUT_MS) ||
+             !control_filter_ready(now)) {
     return CONTROL_REJECTED;
   }
-  remove_expired(now);
   control_queue_result result = CONTROL_QUEUED;
   if (commands.count == ACC_CAPACITY) {
     remove_oldest();
@@ -211,7 +268,7 @@ control_action control_handle_acc(uint8_t data[8], uint32_t now, bool inhibited,
   if (fresh(&commands.direct, now, CONTROL_ACC_TIMEOUT_MS)) {
     return CONTROL_DIRECT_ALREADY_SENT;
   }
-  if (!inputs_fresh(now)) {
+  if (!control_filter_ready(now)) {
     commands.count = 0;
     return CONTROL_FORWARD_ORIGINAL;
   }
@@ -224,12 +281,13 @@ control_action control_handle_acc(uint8_t data[8], uint32_t now, bool inhibited,
     const uint8_t radar_status = data[2];
     const uint8_t cut_in = data[3] & 0x02U;
     memcpy(data, commands.queue[commands.head].data, sizeof(commands.queue[0].data));
-    remove_oldest();
     data[2] |= radar_status & 0x0CU; // malfunction and dirty radar
     data[3] |= cut_in;
     if (options->copy_distance) {
       data[2] = (data[2] & 0xEFU) | (radar_status & 0x10U);
     }
+    if (cancel_requested(data)) return CONTROL_TRANSLATE_CANCEL;
+    remove_oldest();
     apply_speed_lockout(data, options->speed_lockout && stock_type != 1U, now);
     return CONTROL_UPDATE_CHECKSUM;
   }

@@ -4,6 +4,16 @@ from struct import unpack_from
 
 BITRATE = 500_000
 STARTUP_SECONDS = 130
+NORMAL_MASK = 0x0060
+STOCK_MASK = 0x0000
+PASSTHROUGH_MASK = 0x0010
+STOCK_MIRROR_MASK = 0x00B0
+MASK_MODES = {NORMAL_MASK: 1, STOCK_MASK: 1, PASSTHROUGH_MASK: 2, STOCK_MIRROR_MASK: 5}
+MASK_NAMES = {NORMAL_MASK: "Radar filtering", STOCK_MASK: "Stock ACC",
+              PASSTHROUGH_MASK: "Quiet passthrough", STOCK_MIRROR_MASK: "Stock + mirror"}
+MASK_HELP = ", ".join(f"0x{mask:04X} {name}" for mask, name in MASK_NAMES.items())
+HEALTH_VERSION = 3
+SAVE_TEMPORARY = 0x83
 IDS = {"A": 0x123, "B": 0x456}
 OPPOSITE = {"A": "B", "B": "A"}
 REQUEST, RESPONSE, STATUS = 0x2A1, 0x2A9, 0x2A8
@@ -72,7 +82,7 @@ def permitted(side, frame, calibration):
 
 
 def query(service, send, receive):
-    """Read a fixed-length firmware v1 multi-frame reply on the A side."""
+    """Read the fixed-length state or health reply, including offline references."""
     send("A", Frame(REQUEST, request(service)))
     first = receive()
     length = LENGTHS[service]
@@ -87,7 +97,8 @@ def query(service, send, receive):
             raise Interrupted("Diagnostic sequence mismatch.")
         payload.extend(part[1:])
         seq += 1
-    if payload[0] != 1:
+    versions = (1, 2, HEALTH_VERSION) if service == 3 else (1,)
+    if payload[0] not in versions:
         raise Interrupted("Unsupported diagnostic format.")
     return bytes(payload[:length])
 
@@ -95,9 +106,11 @@ def query(service, send, receive):
 def snapshot(stage, state, health):
     if state[2:4] != health[8:10]:
         raise Interrupted("State and health feature masks disagree.")
-    return dict(stage=stage, revision=state[4:8].hex(), mode=health[3], crash_state=state[1],
+    return dict(stage=stage, revision=state[4:8].hex(), health_version=health[0],
+                mode=health[3], crash_state=state[1],
                 can1=state[56], can2=state[57],
                 loaded=health[4], save_result=health[5], sequence=health[6], blocked=health[7],
+                requested_mask=int.from_bytes(health[10:12], "little"),
                 starts=health[2], reset_flags=health[1], mask=int.from_bytes(health[8:10], "little"),
                 **{name: unpack_from("<I", state, offset)[0] for name, offset in (
                     ("uptime_ms", 8), ("rx_errors", 28), ("send_errors", 32),

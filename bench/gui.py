@@ -8,6 +8,7 @@ from tkinter import messagebox, ttk
 import webbrowser
 
 from .app import Config, parse_mask, worker
+from .protocol import MASK_NAMES, NORMAL_MASK
 
 
 MODES = {
@@ -24,6 +25,7 @@ SCENARIOS = {
     "Clean forwarding": "pass", "Missing frame": "drop", "Duplicate frame": "duplicate",
     "Damaged frame": "corrupt", "Out of order": "reorder", "CAN error": "error",
 }
+PROFILES = {f"0x{mask:04X}  {name}": mask for mask, name in MASK_NAMES.items()}
 BACKENDS = {"SLCAN (serial port)": "slcan", "candleLight (gs_usb)": "gs_usb"}
 INK, MUTED, TEAL = "#15354a", "#435d6c", "#006b61"
 COLORS = {"PASS": TEAL, "FAIL": "#ae2828", "INCONCLUSIVE": "#875000"}
@@ -41,9 +43,10 @@ class BenchWindow:
         self.mode = tk.StringVar(value="simulate")
         self.backend = tk.StringVar(value=next(iter(BACKENDS)))
         self.scenario = tk.StringVar(value=next(iter(SCENARIOS)))
+        self.sim_profile = tk.StringVar(value=next(iter(PROFILES)))
         self.a, self.b = tk.StringVar(), tk.StringVar()
         self.confirmed = tk.BooleanVar(value=False)
-        self.revision, self.mask = tk.StringVar(), tk.StringVar(value="0x0064")
+        self.revision, self.mask = tk.StringVar(), tk.StringVar(value=f"0x{NORMAL_MASK:04X}")
         self.power_phase = self.confirmation = None
 
         style = ttk.Style(root)
@@ -86,6 +89,10 @@ class BenchWindow:
         self.fault = ttk.Combobox(self.virtual, textvariable=self.scenario,
                                   values=list(SCENARIOS), state="readonly", width=24)
         self.fault.pack(side="left")
+        ttk.Label(self.virtual, text="Profile").pack(side="left", padx=(16, 10))
+        self.profile = ttk.Combobox(self.virtual, textvariable=self.sim_profile,
+                                    values=list(PROFILES), state="readonly", width=29)
+        self.profile.pack(side="left")
 
         self.live = ttk.Frame(body)
         self.live.grid(row=2, sticky="ew")
@@ -105,7 +112,8 @@ class BenchWindow:
         self.build = ttk.Entry(self.identity, textvariable=self.revision, width=12)
         self.build.pack(side="left", padx=(6, 16))
         ttk.Label(self.identity, text="Expected mask").pack(side="left")
-        self.features = ttk.Entry(self.identity, textvariable=self.mask, width=9)
+        self.features = ttk.Combobox(self.identity, textvariable=self.mask, width=9, state="readonly",
+                                     values=[f"0x{mask:04X}" for mask in MASK_NAMES])
         self.features.pack(side="left", padx=(6, 12))
         self.mode_hint = ttk.Label(self.identity, foreground=MUTED)
         self.mode_hint.pack(side="left")
@@ -160,11 +168,10 @@ class BenchWindow:
         if self.mode.get() == "run":
             try:
                 mask = parse_mask(self.mask.get().strip())
-                hint = "Passthrough" if mask & 0x10 else "Normal"
-                if mask & ~0x7C:
-                    hint = "Invalid mask"
+                hint = MASK_NAMES[mask]
             except ValueError:
-                hint = "Invalid mask"
+                hint = "Choose an expected mask"
+                ready = False
             self.mode_hint.configure(text=hint)
             ready = ready and self.revision.get().strip()
         self.start.configure(state="normal" if ready and not self.busy else "disabled")
@@ -217,9 +224,9 @@ class BenchWindow:
 
     def _busy(self, busy):
         self.busy = busy
-        for widget in (*self.radios, self.refresh, self.check, self.build, self.features, *self.ports):
+        for widget in (*self.radios, self.refresh, self.check, self.build, *self.ports):
             widget.configure(state="disabled" if busy else "normal")
-        for widget in (self.driver, self.fault):
+        for widget in (self.driver, self.features, self.fault, self.profile):
             widget.configure(state="disabled" if busy else "readonly")
         self._disarm()
 
@@ -241,10 +248,15 @@ class BenchWindow:
             return
         mode = self.mode.get()
         try:
+            mask = NORMAL_MASK
+            if mode == "simulate":
+                mask = PROFILES[self.sim_profile.get()]
+            elif mode == "run":
+                mask = parse_mask(self.mask.get().strip())
             config = Config(mode=mode, backend=BACKENDS[self.backend.get()], a=self.a.get().strip(),
                             b=self.b.get().strip(), confirmed=self.confirmed.get(),
                             expected_revision=self.revision.get().strip() if mode == "run" else "",
-                            expected_mask=parse_mask(self.mask.get().strip()) if mode == "run" else 0x0064,
+                            expected_mask=mask,
                             scenario=SCENARIOS[self.scenario.get()] if mode == "simulate" else "pass")
         except ValueError as exc:
             self._disarm()

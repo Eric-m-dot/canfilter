@@ -10,16 +10,22 @@ from threading import Event
 from uuid import uuid4
 
 from .engine import Failure, Runner
-from .protocol import BITRATE, SCENARIOS, STARTUP_SECONDS, Interrupted
+from .protocol import BITRATE, MASK_HELP, MASK_MODES, NORMAL_MASK, SCENARIOS, STARTUP_SECONDS, Interrupted
 from .report import render
 from .simulator import Simulator
 from .usb import channels, discover, open_pair
 
 
+def _check_mask(mask):
+    if type(mask) is not int or mask not in MASK_MODES:
+        raise ValueError(f"Supported masks are {MASK_HELP}.")
+    return mask
+
+
 def parse_mask(text):
     if not re.fullmatch(r"(?:0[xX])?[0-9a-fA-F]{1,4}", text):
-        raise ValueError("Enter the expected mask in hexadecimal, for example 0x0064.")
-    return int(text, 16)
+        raise ValueError("Enter the expected mask in hexadecimal.")
+    return _check_mask(int(text, 16))
 
 
 @dataclass(frozen=True)
@@ -31,9 +37,10 @@ class Config:
     confirmed: bool = False
     scenario: str = "pass"
     expected_revision: str = ""
-    expected_mask: int = 0x0064
+    expected_mask: int = NORMAL_MASK
 
     def __post_init__(self):
+        _check_mask(self.expected_mask)
         if self.mode == "simulate":
             if self.scenario not in SCENARIOS:
                 raise ValueError("Unknown simulation scenario.")
@@ -46,8 +53,6 @@ class Config:
         if self.mode == "run":
             if not re.fullmatch(r"[0-9a-fA-F]{8}", self.expected_revision):
                 raise ValueError("Enter the first eight hexadecimal digits of the installed build commit.")
-            if type(self.expected_mask) is not int or self.expected_mask & ~0x007C:
-                raise ValueError("The expected mask can only use feature bits 2 through 6.")
 
 
 def _destination(base, started):
@@ -114,7 +119,7 @@ def run(config, stop=None, progress=None, output=None, power=None):
         result["power"] = dict(on_confirmed=False, off_confirmed=False, monitor_interrupted=False)
     if config.mode != "calibrate":
         result["startup"] = dict(expected_revision="00000000" if simulated else config.expected_revision.lower(),
-                                 expected_mask=0x0064 if simulated else config.expected_mask,
+                                 expected_mask=config.expected_mask,
                                  required_s=STARTUP_SECONDS, elapsed_s=0,
                                  verdict="INCONCLUSIVE", detail="")
     verdict = "INCONCLUSIVE"
@@ -127,7 +132,7 @@ def run(config, stop=None, progress=None, output=None, power=None):
         try:
             if stop.is_set():
                 raise Interrupted("Stopped before the run started.")
-            connection = (nullcontext(Simulator(config.scenario)) if simulated else
+            connection = (nullcontext(Simulator(config.scenario, mask=config.expected_mask)) if simulated else
                           open_pair(config.backend, config.a, config.b, stop))
             with connection as link:
                 runner = Runner(link, result, writer, stop, progress)

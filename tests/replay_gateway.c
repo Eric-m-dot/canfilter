@@ -96,7 +96,9 @@ int main(int argc, char **argv)
 {
   if (argc != 4) return EXIT_FAILURE;
   uint16_t features;
-  if (!strcmp(argv[1], "normal")) features = DEFAULT_FEATURES;
+  bool stock_mirror = !strcmp(argv[1], "stock-mirror");
+  if (!strcmp(argv[1], "normal") || stock_mirror) features = DEFAULT_FEATURES;
+  else if (!strcmp(argv[1], "stock")) features = 0U;
   else if (!strcmp(argv[1], "passthrough")) features = F_FORCE_PASSTHRU;
   else return EXIT_FAILURE;
   start_ms = (uint32_t)strtoul(argv[2], NULL, 10);
@@ -107,6 +109,11 @@ int main(int argc, char **argv)
 #endif
   set_time(0);
   fixture_start(features);
+  if (stock_mirror) {
+    /* Simulate the quiet, temporary setup before the first replay event. */
+    operation_request(&operation, STOCK_MIRROR_PROFILE, 0, BENCH_SETTLE_MS);
+    assert(operation.mode == STATE_STOCK_MIRROR);
+  }
   consume_mailboxes = true;
   on_tx = record_tx;
 

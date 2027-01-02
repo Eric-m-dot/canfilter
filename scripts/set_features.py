@@ -1,45 +1,41 @@
 #!/usr/bin/env python3
+import argparse
+from pathlib import Path
 import sys
 import time
-from panda import Panda
-from canfilter import CanFilter, FEATURE_LOCKSPEED, FEATURE_FAKELEAD, FEATURE_PASSTHRU, FEATURE_MIRROR_MSG, FEATURE_SET_DISTANCE
 
-if __name__ == "__main__":
 
-  if len(sys.argv) < 3:
-    print(f'''usage:
-    {sys.argv[0]} <features> <save-flash>
-    feaures: LOCKSPEED,FAKELEAD,PASSTHRU,MIRRORMSG,DISTANCEREQ''')
-    sys.exit(1)
+def main():
+  parser = argparse.ArgumentParser(
+    description="Isolated bench only. Disconnect the vehicle, radar and other controllers. "
+                "Use an adapter already authorized for bench diagnostics. Panda safety settings are left unchanged.")
+  parser.add_argument("mode", choices=("FILTER", "STOCK", "PASSTHRU", "STOCKMIRROR"),
+                      help="radar filtering, factory ACC, silent passthrough or temporary stock ACC with mirror")
+  parser.add_argument("save", choices=("0", "1"), help="0 for temporary settings, 1 to save to flash")
+  args = parser.parse_args()
+  save = args.save == '1'
+  if args.mode == 'STOCKMIRROR' and save:
+    parser.error('STOCKMIRROR is temporary only')
 
-  FEATURES = sys.argv[1].split(",")
-  if sys.argv[2] not in ('0', '1'):
-    sys.exit('save-flash must be 0 (temporary) or 1 (isolated bench)')
-  save = sys.argv[2] == '1'
-  features = 0
-  for f in FEATURES:
-    if f == 'LOCKSPEED':
-      features |= FEATURE_LOCKSPEED
-    elif f == 'FAKELEAD':
-      features |= FEATURE_FAKELEAD
-    elif f == 'PASSTHRU':
-      features |= FEATURE_PASSTHRU
-    elif f == 'MIRRORMSG':
-      features |= FEATURE_MIRROR_MSG
-    elif f == 'DISTANCEREQ':
-      features |= FEATURE_SET_DISTANCE
-    else:
-      sys.exit(f"Unknown feature {f!r}")
+  # Validate the entire request before importing the adapter or opening USB.
+  sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+  from canfilter import (CanFilter, FEATURE_PASSTHRU, FILTER_PROFILE, STOCK_MIRROR_PROFILE,
+                         HEALTH_VERSION, PROFILE_MODES)
+  from panda import Panda
 
+  features = {'FILTER': FILTER_PROFILE, 'STOCK': 0, 'PASSTHRU': FEATURE_PASSTHRU,
+              'STOCKMIRROR': STOCK_MIRROR_PROFILE}[args.mode]
+  expected_mode = PROFILE_MODES[features]
   p = Panda()
-  p.set_safety_mode(Panda.SAFETY_ALLOUTPUT)
+  deadline = time.monotonic() + 1.0
+  while p.can_recv():
+    if time.monotonic() >= deadline:
+      sys.exit('CAN receive queue did not drain. Check bench isolation.')
 
-  while 1:
-    if len(p.can_recv()) == 0:
-      break
-
-  previous = CanFilter.get_health(p)['request_sequence']
-  CanFilter.set_features(p, features, save)
+  try:
+    previous = CanFilter.set_features(p, features, save)
+  except (ValueError, OSError) as exc:
+    sys.exit(f'No configuration sent. Check the isolated bench and diagnostic connection. {exc}')
   deadline = time.monotonic() + 1.0
   # Keep the bus idle during a possible two-page erase and mirror repair.
   if save:
@@ -47,14 +43,24 @@ if __name__ == "__main__":
   warning = ' A copy may have committed. Check the boot load result and active settings after restart.' if save else ''
   while time.monotonic() < deadline:
     time.sleep(0.03)
-    status = CanFilter.get_health(p)
+    try:
+      status = CanFilter.get_health(p)
+    except (ValueError, OSError) as exc:
+      sys.exit(f'Configuration unconfirmed ({exc}).{warning}')
+    if status['health_version'] != HEALTH_VERSION:
+      sys.exit(f'Configuration unconfirmed. Firmware health version changed.{warning}')
     if status['request_sequence'] == previous or status['request_status'] == 'PENDING':
       continue
     if status['request_sequence'] != (previous + 1) % 256 or status['requested_features'] != features:
       sys.exit('Another configuration request intervened. Check the active settings.')
-    if status['request_status'] != ('OK' if save else 'TEMPORARY') or status['active_features'] != features:
+    if (status['request_status'] != ('OK' if save else 'TEMPORARY') or
+        status['active_features'] != features or status['mode'] != expected_mode):
       sys.exit(f"Configuration unconfirmed ({status['request_status']}). Active mode {status['mode']}.{warning}")
-    print(f"{status['request_status']}   Active mode {status['mode']}")
+    print(f"{status['request_status']}   Profile {args.mode} (0x{features:04X})   Active mode {status['mode']}")
     break
   else:
     sys.exit('No configuration acknowledgement. Check the active settings.' + warning)
+
+
+if __name__ == "__main__":
+  main()

@@ -79,19 +79,53 @@ static bool read_record(uint32_t address, Record record)
   return occupied;
 }
 
+static void make_record(Record r, uint32_t sequence, uint16_t value)
+{
+  r[MAGIC] = RECORD_MAGIC;
+  r[VERSION] = RECORD_VERSION;
+  r[SEQ_LO] = (uint16_t)sequence;
+  r[SEQ_HI] = (uint16_t)(sequence >> 16);
+  r[VALUE] = value;
+  r[INVERSE] = (uint16_t)~value;
+  r[CRC_FIELD] = record_crc(r);
+  r[COMMIT] = RECORD_COMMIT;
+}
+
+/* Before any record commits, each retry writes generation 1 in the next
+   slot. Only the last write can be partial. All later words must be erased. */
+static bool interrupted_initial_record(const Record r)
+{
+  if (r[COMMIT] == RECORD_COMMIT) return false;
+  Record expected;
+  make_record(expected, 1U, r[VALUE] & CONFIG_FEATURE_MASK);
+  for (unsigned i = 0; i < COMMIT; ++i) {
+    if (r[i] == expected[i]) continue;
+    /* A torn write can leave extra bits set but cannot clear extra bits. */
+    if ((r[i] & expected[i]) != expected[i]) return false;
+    for (unsigned j = i + 1U; j < WORDS; ++j) {
+      if (r[j] != UINT16_MAX) return false;
+    }
+    return true;
+  }
+  return true;  /* Only the final commit word was interrupted. */
+}
+
 static ConfigResult scan_journal(Page *page)
 {
   page->incomplete = true;
   for (unsigned slot = 0; slot < SLOTS; ++slot) {
     Record r;
     if (!read_record(page->start + (uint32_t)(slot * sizeof(Record)), r)) continue;
-    if (slot != page->used) page->reclaim = true;
+    if (slot != page->used) {
+      page->reclaim = true;
+      page->incomplete = false;
+    }
     page->used = slot + 1U;
     if (r[MAGIC] == RECORD_MAGIC ||
         (r[VERSION] == RECORD_VERSION && (r[VALUE] ^ r[INVERSE]) == UINT16_MAX)) {
       page->journal_shape = true;
     }
-    if (r[COMMIT] == RECORD_COMMIT || (r[MAGIC] & RECORD_MAGIC) != RECORD_MAGIC) {
+    if (page->incomplete && !interrupted_initial_record(r)) {
       page->incomplete = false;
     }
     if (r[MAGIC] != RECORD_MAGIC || r[COMMIT] != RECORD_COMMIT || r[CRC_FIELD] != record_crc(r)) {
@@ -218,11 +252,8 @@ static ConfigResult append_record(const Page *page, uint32_t sequence, uint16_t 
 {
   if (page->used >= SLOTS) return CONFIG_FULL;
   uint32_t address = page->start + (uint32_t)(page->used * sizeof(Record));
-  Record r = {
-    RECORD_MAGIC, RECORD_VERSION, (uint16_t)sequence, (uint16_t)(sequence >> 16),
-    value, (uint16_t)~value, 0U, RECORD_COMMIT
-  };
-  r[CRC_FIELD] = record_crc(r);
+  Record r;
+  make_record(r, sequence, value);
   /* Check each halfword before programming it. Never write the commit word
      until every preceding field has been read back successfully. */
   for (unsigned i = 0; i < WORDS; ++i) {

@@ -14,6 +14,7 @@ static void speed(uint16_t centi_kph, uint32_t now)
   uint8_t data[8] = {0};
   data[5] = (uint8_t)(centi_kph >> 8);
   data[6] = (uint8_t)centi_kph;
+  data[7] = toyota_checksum(0xB4, data, 8);
   control_observe_vehicle(0xB4, data, 8, now);
 }
 
@@ -23,6 +24,8 @@ static void inputs(uint32_t now, uint16_t centi_kph, bool active, bool initializ
   uint8_t lockout[8] = {0};
   cruise[0] = active ? 0x20 : 0;
   lockout[1] = initializing ? 0x60 : 0;
+  cruise[7] = toyota_checksum(0x1D2, cruise, 8);
+  lockout[7] = toyota_checksum(0x1D3, lockout, 8);
   speed(centi_kph, now);
   control_observe_vehicle(0x1D2, cruise, 8, now);
   control_observe_vehicle(0x1D3, lockout, 8, now);
@@ -60,7 +63,7 @@ static void test_startup(void)
   memcpy(data, stock, 8);
   assert(control_handle_acc(data, 551, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
   assert(!memcmp(data, command, 7));
-  assert(control_observe_direct(stock, 552));
+  assert(control_observe_direct(stock, 552) == CONTROL_DIRECT_ACTIVE);
   assert(control_handle_acc(data, 553, false, &defaults) == CONTROL_DIRECT_ALREADY_SENT);
   control_expire_commands();
   expect_original(554, false);
@@ -111,7 +114,7 @@ static void test_aging_and_source_changes(void)
   assert(data[0] == 2 && data[2] == 0x1C && data[3] == 2);
   expect_original(1301, false); // Empty translated queue never drops a stock frame.
   assert(control_queue_acc(command, 1302) == CONTROL_QUEUED);
-  assert(control_observe_direct(stock, 1303));
+  assert(control_observe_direct(stock, 1303) == CONTROL_DIRECT_ACTIVE);
   assert(control_queue_acc(command, 1304) == CONTROL_REJECTED);
   inputs(1400, 5000, true, false);
   assert(control_handle_acc(data, 1602, false, &defaults) == CONTROL_DIRECT_ALREADY_SENT);
@@ -162,6 +165,57 @@ static void test_input_gaps(void)
   expect_original(1008, false); // No radar frame arrived while the inputs were stale.
 }
 
+static void test_translated_cancel(void)
+{
+  uint8_t data[8];
+  uint8_t cancel[8] = {0,0,0x40,1};
+  const uint32_t start = UINT32_MAX - 100U;
+  control_reset();
+  inputs(start, 5000, true, false);
+  for (unsigned i = 0; i < 15; ++i)
+    assert(control_queue_acc(stock, start) == CONTROL_QUEUED);
+  assert(control_queue_acc(cancel, start) == CONTROL_QUEUED);
+  assert(control_observe_direct(stock, start + 1U) == CONTROL_CANCEL_PENDING);
+  assert(control_queue_acc(stock, start + 2U) == CONTROL_REJECTED);
+
+  // Without a mailbox acknowledgement, keep offering the same request.
+  for (unsigned i = 0; i < 2; ++i) {
+    memcpy(data, stock, 8);
+    assert(control_handle_acc(data, start + 3U + i, false, &defaults) == CONTROL_TRANSLATE_CANCEL);
+    assert(!memcmp(data, cancel, 7));
+  }
+  cancel[4] = 0x12;
+  assert(control_queue_acc(cancel, start + 10U) == CONTROL_QUEUED);
+  memcpy(data, stock, 8);
+  assert(control_handle_acc(data, start + 309U, false, &defaults) == CONTROL_TRANSLATE_CANCEL);
+  assert(!memcmp(data, cancel, 7));
+  assert(control_queue_acc(stock, start + 309U) == CONTROL_REJECTED);
+  memcpy(data, stock, 8);
+  assert(control_handle_acc(data, start + 310U, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
+  assert(!(data[3] & 1U));
+
+  // An already-delivered cancel, a gap, or changed PCS retires the request.
+  assert(control_observe_direct(stock, 211) == CONTROL_DIRECT_ACTIVE);
+  assert(control_queue_acc(cancel, 212) == CONTROL_QUEUED);
+  assert(control_observe_direct(cancel, 213) == CONTROL_DIRECT_CANCELLED);
+  assert(control_queue_acc(stock, 214) == CONTROL_QUEUED);
+  assert(control_queue_acc(cancel, 215) == CONTROL_QUEUED);
+  memcpy(data, cancel, 8);
+  assert(control_handle_acc(data, 216, false, &defaults) == CONTROL_FORWARD_CANCEL);
+  assert(!memcmp(data, cancel, 8));
+  assert(control_queue_acc(cancel, 217) == CONTROL_QUEUED);
+  assert(!control_pre_collision_idle(0x283, idle_pcs, 9, 218));
+  expect_original(219, false);
+  inputs(220, 5000, true, false);
+  assert(control_queue_acc(cancel, 719) == CONTROL_QUEUED);
+  expect_original(720, false);
+  assert(control_queue_acc(cancel, 721) == CONTROL_CANCEL_REJECTED);
+  inputs(722, 5000, true, false);
+  memcpy(data, stock, 8);
+  assert(control_handle_acc(data, 723, false, &defaults) == CONTROL_UPDATE_CHECKSUM);
+  assert(!(data[3] & 1U));
+}
+
 static void test_pre_collision_priority(void)
 {
   const uint8_t changed_pcs[] = {1, 255, 0, 0, 0, 0, 0x8C};
@@ -176,7 +230,7 @@ static void test_pre_collision_priority(void)
   assert(control_queue_acc(stock, 1105) == CONTROL_REJECTED);
   inputs(1106, 5000, true, false);
   expect_original(1107, true);
-  assert(control_observe_direct(stock, 1108));
+  assert(control_observe_direct(stock, 1108) == CONTROL_DIRECT_ACTIVE);
   expect_original(1109, true);
   uint8_t data[8] = {0};
   assert(control_handle_acc(data, 1110, false, &defaults) == CONTROL_FORWARD_ORIGINAL);
@@ -228,6 +282,7 @@ int main(void)
   test_aging_and_source_changes();
   test_fifo();
   test_input_gaps();
+  test_translated_cancel();
   test_pre_collision_priority();
   test_lead_and_wrap();
   puts("Control tests passed");

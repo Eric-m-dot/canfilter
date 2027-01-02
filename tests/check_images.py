@@ -43,6 +43,19 @@ def check_binary(path, base, limit):
     require(stack == symbols["_estack"] == 0x2000FFF0, f"{path} initial stack mismatch")
     require(reset == (symbols["Reset_Handler"] | 1) and base < reset < base + len(data),
             f"{path} invalid reset vector")
+    # STM32F105xC IRQ numbers. Check the actual linked table, including the
+    # time base for HAL startup waits. Weak aliases to the default loop fail.
+    handlers = {-1: "SysTick_Handler", 19: "CAN1_TX_IRQHandler",
+                20: "CAN1_RX0_IRQHandler", 22: "CAN1_SCE_IRQHandler"}
+    if base == APP:
+        handlers.update({21: "CAN1_RX1_IRQHandler", 54: "TIM6_IRQHandler",
+                         63: "CAN2_TX_IRQHandler", 64: "CAN2_RX0_IRQHandler",
+                         65: "CAN2_RX1_IRQHandler", 66: "CAN2_SCE_IRQHandler"})
+    for irq, name in handlers.items():
+        address, = struct.unpack_from("<I", data, 4 * (16 + irq))
+        require(address == (symbols[name] | 1) and base < address < base + len(data)
+                and address != (symbols["Default_Handler"] | 1),
+                f"{path} missing or misplaced {name}")
     return data, symbols
 
 
@@ -52,6 +65,11 @@ def check_build(folder, watchdog):
     signed = (folder / "CanFilter.bin.signed").read_bytes()
     for name in ("HAL_IWDG_Init", "HAL_IWDG_Refresh"):
         require((name in symbols) == watchdog, f"{folder} unexpected linkage for {name}")
+    for name in ("control_queue_acc", "control_handle_acc", "control_observe_direct"):
+        require(name not in symbols, f"{folder} contains unsupported ACC control path {name}")
+    for name in ("control_pre_collision_idle", "toyota_checksum", "control_filter_observe_direct",
+                 "control_filter_stream_fresh", "control_radar_duplicate"):
+        require(name in symbols, f"{folder} missing {name}")
     require(len(signed) == len(raw) + len(VERSION_RECORD) + SIGNATURE_SIZE,
             "Wrong signing trailer size")
     require(len(signed) < 32768 and len(signed) % 4 == 0,

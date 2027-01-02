@@ -1,32 +1,42 @@
 #!/usr/bin/env python3
-import time
 import argparse
-from panda import Panda
-from canfilter import CanFilter
+from pathlib import Path
+import sys
+import time
 
-if __name__ == "__main__":
-  parser = argparse.ArgumentParser(description='Flash can-filter over can')
-  parser.add_argument('--recover', action='store_true')
-  parser.add_argument("fn", type=str, nargs='?', help="flash file")
+
+def main():
+  parser = argparse.ArgumentParser(description="Update the CAN filter on an isolated bench.")
+  action = parser.add_mutually_exclusive_group(required=True)
+  action.add_argument("image", type=Path, nargs="?", help="explicit firmware image to transfer")
+  action.add_argument("--loader-only", action="store_true", help="enter the CAN loader without flashing")
+  action.add_argument("--recover", action="store_true", help="enter the recovery bootloader without flashing")
   args = parser.parse_args()
 
+  # Prefer this checkout when invoked by path from another working directory.
+  sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+  from canfilter import CanFilter
+  from panda import Panda
+
+  if args.image is not None:
+    try:
+      code = CanFilter.load_firmware(args.image)
+    except (OSError, ValueError) as exc:
+      parser.error(str(exc))
+
   p = Panda()
-  p.set_safety_mode(Panda.SAFETY_ALLOUTPUT)
+  deadline = time.monotonic() + 1.0
+  while p.can_recv():
+    if time.monotonic() >= deadline:
+      parser.error("CAN receive queue did not drain. Check bench isolation.")
 
-  while 1:
-    if len(p.can_recv()) == 0:
-      break
-
-  if args.recover:
-    p.can_send(0x2A0, b"\xce\xfa\xad\xde\x1e\x0b\xb0\x02", 0)
-    exit(0)
+  if args.image is not None:
+    # Use the validated bytes even if the path changes after opening the adapter.
+    CanFilter.flash(p, code)
   else:
-    p.can_send(0x2A0, b"\xce\xfa\xad\xde\x1e\x0b\xb0\x0a", 0)
+    CanFilter.reset(p, enter_bootstub=args.loader_only, enter_bootloader=args.recover)
 
-  if args.fn:
-    time.sleep(1)
-    print("flashing", args.fn)
-    CanFilter.flash(p, args.fn)
 
-  print("can flash done")
+if __name__ == "__main__":
+  main()
 

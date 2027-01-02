@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 from bench import app, usb
 from bench import __main__ as cli
 from bench.engine import Failure, Measurements
-from bench.protocol import (FLOW, FORWARDING, REQUEST, RESPONSE, Frame, Interrupted,
+from bench.protocol import (FLOW, FORWARDING, REQUEST, RESPONSE, STATUS, Frame, Interrupted,
                             permitted, query, request)
 from bench.simulator import Simulator
 
@@ -59,6 +59,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(path.parent.parent, self.output.resolve())
         self.assertEqual(result, json.loads(path.with_name("result.json").read_text()))
         html = path.read_text(encoding="utf8")
+        self.html = html
         self.assertIn(result["verdict"], html)
         self.assertIn('href="frames.csv"', html)
         self.assertIn('href="result.json"', html)
@@ -77,16 +78,19 @@ class BenchTests(unittest.TestCase):
         result = self.exercise(progress=lambda *args: events.append(args))
         self.open_pair.assert_not_called()
         self.assertEqual(result["verdict"], "PASS")
+        self.assertEqual(result["startup"]["expected_mask"], 0x0060)
+        self.assertEqual({(s["mask"], s["mode"], s["health_version"]) for s in result["snapshots"]},
+                         {(0x0060, 1, 3)})
         self.assertEqual([c["matched"] for c in result["cases"]], [100, 100, 200])
         self.assertEqual(events[-1], ("S3", 200, 200))
         self.assertEqual(result["counts"]["echo"], 480)
         self.assertEqual(result["counts"]["status"], 40)
         self.assertEqual(len(self.tx), 480)
         self.assertEqual({r["can_id"] for r in self.tx}, {"0x123", "0x456", "0x2A1"})
-        snapshots = result["snapshots"][-6:]
-        self.assertEqual(len(snapshots), 6)
+        snapshots = result["snapshots"][-7:]  # Final startup sample through S3.
+        self.assertEqual(len(snapshots), 7)
         self.assertEqual([end["received"] - start["received"]
-                          for start, end in zip(snapshots[::2], snapshots[1::2])], [102, 102, 202])
+                          for start, end in zip(snapshots, snapshots[1:])], [4, 102, 6, 102, 6, 202])
         for stage, can_id, port, tag in (("S1", "0x123", "A", "A1000001"),
                                         ("S2", "0x456", "B", "B2000002"),
                                         ("S3", "0x123", "A", "A1000003"),
@@ -189,6 +193,70 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual(self.fake_run(link)["verdict"], expected)
                 self.assertTrue(all(row["stage"] != "S2" for row in self.tx))
 
+    def test_ingress_discrepancies_between_stages_stop_before_markers(self):
+        # Each startup snapshot takes four submissions. Each completed
+        # single-direction case adds 100 markers and two snapshots.
+        for stage, completed in (("S1", 56), ("S2", 164), ("S3", 272)):
+            for change in (1, -1):
+                with self.subTest(stage=stage, change=change):
+                    link = Simulator()
+                    send = link.send
+
+                    def shift_counter(side, frame):
+                        if link.received == completed:
+                            link.send = send
+                            link.received += change
+                        send(side, frame)
+
+                    link.send = shift_counter
+                    result = self.fake_run(link)
+                    self.assertEqual(result["verdict"], "INCONCLUSIVE")
+                    self.assertIn("RX delta", result["reason"])
+                    self.assertEqual(result["cases"][-1]["name"], stage)
+                    self.assertEqual(result["cases"][-1]["sent"], 0)
+
+    def test_ingress_wrap_between_startup_and_s1(self):
+        link = Simulator()
+        # RX at the last startup state request is 0xffffffff.
+        link.received = 0xFFFFFFFF - 55
+        send = link.send
+
+        def wrap_counter(side, frame):
+            if link.received == 0xFFFFFFFF:
+                link.received = -1
+            send(side, frame)
+
+        link.send = wrap_counter
+        self.assertEqual(self.fake_run(link)["verdict"], "PASS")
+
+    def test_status_after_final_state_read_can_fail_s3(self):
+        for offset, key in enumerate(("rx_errors", "send_errors", "can_errors", "overflows"), 1):
+            with self.subTest(counter=key):
+                link = Simulator()
+                health = link.health
+
+                def late_error():
+                    if link.received == 479:  # Last health request, after S3 state.
+                        data = bytearray(8)
+                        data[offset] = 1
+                        link.queue("A", Frame(STATUS, bytes(data)))
+                    return health()
+
+                link.health = late_error
+                result = self.fake_run(link)
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertIn(key, result["reason"])
+                self.assertEqual(result["counts"]["error"], 0)  # No CAN error frame.
+                self.assertEqual([c["verdict"] for c in result["cases"]], ["PASS", "PASS", "FAIL"])
+
+    def test_status_error_before_initial_snapshot_blocks_baseline(self):
+        link = Simulator()
+        link.queue("A", Frame(STATUS, bytes.fromhex("5200000100000000")))
+        result = self.fake_run(link)
+        self.assertEqual(result["verdict"], "INCONCLUSIVE")
+        self.assertIn("can_errors", result["reason"])
+        self.assertFalse(self.tx)
+
     def assert_startup_blocked(self, result, verdict="INCONCLUSIVE"):
         self.assertEqual(result["verdict"], verdict)
         self.assertEqual(result["startup"]["verdict"], verdict)
@@ -207,7 +275,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(startup["required_s"], 130)
         self.assertGreaterEqual(startup["elapsed_s"], 130)
         self.assertEqual(startup["expected_revision"], "00000000")
-        self.assertEqual(startup["expected_mask"], 0x0064)
+        self.assertEqual(startup["expected_mask"], 0x0060)
         self.assertEqual(events[:131], [("Startup", i, 130) for i in range(131)])
         self.assertEqual(events[131], ("S1", 1, 100))
         boot = result["snapshots"][:-6]
@@ -224,19 +292,73 @@ class BenchTests(unittest.TestCase):
         self.assertTrue(all(row["port"] == "A" for row in self.tx[:first]))
 
     def test_startup_wrong_firmware_or_intended_settings(self):
-        for settings in (dict(expected_revision="deadbeef"), dict(expected_mask=0x0060),
-                         dict(expected_mask=0x0074)):
+        for settings in (dict(expected_revision="deadbeef"), dict(expected_mask=0x0010), dict(expected_mask=0)):
             with self.subTest(settings=settings):
                 self.assert_startup_blocked(self.fake_run(Simulator(), **settings))
                 self.assertEqual(len(self.tx), 4)
+
+    def test_old_firmware_with_matching_mask_cannot_pass_startup(self):
+        for version in (1, 2):
+            for mask in (0, 0x0060):
+                with self.subTest(version=version, mask=mask):
+                    link = Simulator(mask=mask)
+                    alter_reply(link, "health", 0, bytes([version]))
+                    result = self.fake_run(link, expected_mask=mask)
+                    self.assert_startup_blocked(result)
+                    self.assertIn("health version 3", result["reason"])
+                    self.assertEqual(len(self.tx), 4)
+
+    def test_startup_blocks_legacy_masks_even_when_diagnostics_agree(self):
+        for mask in (0x0004, 0x0020, 0x0040, 0x0064, 0x0074, 0x0100):
+            with self.subTest(mask=mask):
+                link = Simulator()
+                alter_reply(link, "state", 2, struct.pack("<H", mask))
+                alter_reply(link, "health", 8, struct.pack("<H", mask))
+                result = self.fake_run(link)
+                self.assert_startup_blocked(result)
+                self.assertIn(f"Unsupported filter feature mask 0x{mask:04X}", result["reason"])
+                self.assertEqual(len(self.tx), 4)
+
+    def test_simulated_profiles_keep_transmit_plan_read_only(self):
+        baseline = None
+        for mask, mode, label in ((0x0060, 1, "Radar filtering"), (0x0000, 1, "Stock ACC"),
+                                  (0x0010, 2, "Quiet passthrough"), (0x00B0, 5, "Stock + mirror")):
+            with self.subTest(mask=mask):
+                result = self.exercise(app.Config(expected_mask=mask))
+                self.open_pair.assert_not_called()
+                self.assertEqual(result["verdict"], "PASS")
+                self.assertEqual(result["counts"]["status"], 40 if mode == 1 else 0)
+                self.assertEqual({(s["mask"], s["mode"]) for s in result["snapshots"]}, {(mask, mode)})
+                self.assertIn(f"<td>{label}</td><td>0x{mask:04X}</td>", self.html)
+                if mask == 0x00B0:
+                    self.assertEqual({(s["requested_mask"], s["save_result"]) for s in result["snapshots"]},
+                                     {(0x00B0, 0x83)})
+                requests = [(r["port"], r["can_id"], r["data_hex"]) for r in self.tx]
+                if baseline is None:
+                    baseline = requests
+                self.assertEqual(requests, baseline)
+
+    def test_inconsistent_mask_mode_or_temporary_selection_stops_before_markers(self):
+        for mask, mode in ((0x00B0, 1), (0x00B0, 2), (0x0010, 5), (0x0060, 5), (0, 5)):
+            with self.subTest(mask=mask, mode=mode):
+                link = Simulator(mask=mask)
+                alter_reply(link, "health", 3, bytes([mode]))
+                self.assert_startup_blocked(self.fake_run(link, expected_mask=mask))
+        for offset, data in ((5, b"\x80"), (5, b"\0"), (10, b"\x10\0")):
+            with self.subTest(offset=offset, data=data):
+                link = Simulator(mask=0x00B0)
+                alter_reply(link, "health", offset, data)
+                result = self.fake_run(link, expected_mask=0x00B0)
+                self.assert_startup_blocked(result)
+                self.assertIn("temporary selection", result["reason"])
 
     def test_startup_matching_passthrough_and_retained_boot_count(self):
         link = Simulator()
         # PIN, POR and software reset flags can coexist on a healthy boot.
         alter_reply(link, "health", 1, bytes([7, 3, 2, 0]))
-        alter_reply(link, "health", 8, b"\x74\0")
-        alter_reply(link, "state", 1, bytes.fromhex("027400deadbeef"))
-        result = self.fake_run(link, expected_revision="deadbeef", expected_mask=0x0074)
+        alter_reply(link, "health", 8, b"\x10\0")
+        alter_reply(link, "state", 1, bytes.fromhex("021000deadbeef"))
+        result = self.fake_run(link, expected_revision="deadbeef", expected_mask=0x0010)
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual(result["snapshots"][-1]["mode"], 2)
 
@@ -260,7 +382,7 @@ class BenchTests(unittest.TestCase):
                 self.assert_startup_blocked(self.fake_run(link))
 
     def test_startup_changes_in_last_interval(self):
-        for service, offset, data in (("health", 1, b"\x04"), ("health", 2, b"\x02"),
+        for service, offset, data in (("health", 0, b"\x02"), ("health", 1, b"\x04"), ("health", 2, b"\x02"),
                                       ("state", 4, b"\x77"), ("state", 8, bytes(4)),
                                       ("state", 48, b"\x01")):
             with self.subTest(service=service, offset=offset):
@@ -315,6 +437,24 @@ class BenchTests(unittest.TestCase):
         result = self.exercise(stop=stop, progress=progress)
         self.assert_startup_blocked(result)
         self.assertEqual(result["startup"]["elapsed_s"], 65)
+
+    def test_pause_during_startup_snapshot_even_when_clocks_agree(self):
+        for second in (10, 130):
+            with self.subTest(second=second):
+                link = Simulator()
+                send = link.send
+
+                def stall(side, frame):
+                    if link.received == 4 * (second // 10):
+                        # The simulator uses this clock for both host and firmware.
+                        link.clock += 1.7
+                    send(side, frame)
+
+                link.send = stall
+                result = self.fake_run(link)
+                self.assert_startup_blocked(result)
+                self.assertIn("Gap in startup monitoring", result["reason"])
+                self.assertEqual(result["snapshots"][-1]["stage"], f"Startup {second} s")
 
 
 class PoweredSessionTests(unittest.TestCase):
@@ -489,17 +629,29 @@ class PoweredSessionTests(unittest.TestCase):
         self.assertEqual(result["counts"]["error"], 1)
         self.assertTrue(result["power"]["monitor_interrupted"])
 
+    def test_filter_status_error_during_shutdown_prevents_pass(self):
+        self.start().set()
+        off = self.prompt("off")
+        self.wait_for_shutdown_frame("A", Frame(STATUS, bytes.fromhex("120000010000a0e0")))
+        result = self.finish(off, "FAIL")
+        self.assertIn("can_errors", result["reason"])
+        self.assertEqual(result["counts"]["status"], 41)
+        self.assertEqual(result["counts"]["error"], 0)
+
     def test_control_inputs_required_before_open(self):
         for revision in ("", "1234567", "12345678a", "1234567z", " 12345678"):
             with self.assertRaises(ValueError):
                 live(expected_revision=revision)
-        for mask in (-4, 0x80, 0x01, 0x10064, "0x64"):
+        for mask in (-4, 0x80, 0x01, 0x04, 0x20, 0x40, 0x64, 0x74, 0x10064, "0x64", False):
             with self.assertRaises(ValueError):
                 live(expected_mask=mask)
-        self.assertEqual(app.parse_mask("0064"), 0x64)
-        self.assertEqual(app.parse_mask("0x0074"), 0x74)
-        with self.assertRaises(ValueError):
-            app.parse_mask("-0x01")
+        self.assertEqual(app.parse_mask("0000"), 0)
+        self.assertEqual(app.parse_mask("0060"), 0x60)
+        self.assertEqual(app.parse_mask("0x0010"), 0x10)
+        self.assertEqual(app.parse_mask("0x00b0"), 0xB0)
+        for mask in ("-0x01", "0064", "0x0074", "0x00B4", "0x0030"):
+            with self.assertRaises(ValueError):
+                app.parse_mask(mask)
         with self.assertRaises(ValueError):
             app.run(live())
         with patch.object(sys.stdin, "isatty", return_value=False), self.assertRaises(ValueError):
@@ -525,7 +677,7 @@ class PoweredSessionTests(unittest.TestCase):
 
     def test_cli_live_success(self):
         args = ["bench", "run", "--backend", "slcan", "--a", "COM3", "--b", "COM4",
-                "--revision", "00000000", "--isolated", "--mask", "0x0064"]
+                "--revision", "00000000", "--isolated"]
         with (patch.object(sys.stdin, "isatty", return_value=True), patch.object(sys, "argv", args),
               patch("builtins.input", side_effect=["on", "off"]), redirect_stdout(io.StringIO()) as output,
               patch.object(sys.stdout, "isatty", return_value=True)):
@@ -536,6 +688,30 @@ class PoweredSessionTests(unittest.TestCase):
 
 
 class InterfaceTests(unittest.TestCase):
+    def test_cli_profiles_for_simulation_and_live_expectations(self):
+        with (patch.object(cli, "run") as offline, patch.object(cli, "_live") as powered,
+              redirect_stdout(io.StringIO())):
+            offline.return_value = powered.return_value = ("index.html", dict(verdict="PASS", reason="", cases=[]))
+            for mode, call in (("simulate", offline), ("run", powered)):
+                args = ["bench", mode]
+                if mode == "run":
+                    args += ["--backend", "slcan", "--a", "COM3", "--b", "COM4", "--revision", "00000000", "--isolated"]
+                for mask in (None, "0x0060", "0000", "0010", "00b0"):
+                    argv = args + (["--mask", mask] if mask else [])
+                    with self.subTest(mode=mode, mask=mask), patch.object(sys, "argv", argv):
+                        self.assertEqual(cli.main(), 0)
+                        self.assertEqual(call.call_args.args[0].expected_mask, int(mask or "60", 16))
+
+    def test_cli_rejects_legacy_masks_before_power_or_usb(self):
+        args = ["bench", "run", "--backend", "slcan", "--a", "COM3", "--b", "COM4",
+                "--revision", "00000000", "--isolated", "--mask"]
+        with patch.object(cli, "_live") as powered, redirect_stderr(io.StringIO()):
+            for mask in ("0x0064", "0074"):
+                with patch.object(sys, "argv", [*args, mask]), self.assertRaises(SystemExit) as exc:
+                    cli.main()
+                self.assertEqual(exc.exception.code, 2)
+            powered.assert_not_called()
+
     def test_cli_requires_confirmation_and_returns_verdict(self):
         with (patch.object(cli, "run") as run, patch.object(cli, "_live") as powered,
               redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
@@ -584,7 +760,7 @@ class InterfaceTests(unittest.TestCase):
 
     def test_diagnostic_sequence_and_version(self):
         first = bytes.fromhex("100c010001010180")
-        last = bytes.fromhex("2100006400000000")
+        last = bytes.fromhex("2100000000000000")
         for pair in ((first, b"\x22" + last[1:]), (first[:2] + bytes(6), last), (bytes(8),)):
             with self.assertRaises(Interrupted):
                 query(3, Mock(), iter(pair).__next__)

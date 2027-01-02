@@ -8,6 +8,13 @@
 #define DIAGNOSTIC_HEALTH_BYTES 12U
 #define DIAGNOSTIC_SIGNATURE_BYTES 128U
 
+/* Same 12-byte layout. Version 3 has explicit, selectable radar profiles. */
+#ifdef CANFILTER_ACC_REFERENCE
+#define DIAGNOSTIC_HEALTH_VERSION 1U
+#else
+#define DIAGNOSTIC_HEALTH_VERSION 3U
+#endif
+
 /* Capture the HAL values once, then encode the same snapshot for both formats. */
 typedef struct {
   Operation operation;

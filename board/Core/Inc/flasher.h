@@ -356,7 +356,7 @@ static void MX_CAN1_Init(void)
   hcan1.Init.TransmitFifoPriority = DISABLE;
   if (HAL_CAN_Init(&hcan1) != HAL_OK)
   {
-    Error_Handler();
+    NVIC_SystemReset();
   }
   /* USER CODE BEGIN CAN1_Init 2 */
 
@@ -366,6 +366,8 @@ static void MX_CAN1_Init(void)
 
 void soft_flasher_start(void) {
 
+  // Only SysTick is armed. The HAL needs it for CAN init/start timeouts.
+  enable_interrupts();
   MX_CAN1_Init();
 
   enter_bootloader_mode = 0;
@@ -388,22 +390,23 @@ void soft_flasher_start(void) {
   if (HAL_CAN_ConfigFilter(&hcan1, &sFilterConfig1) != HAL_OK)
   {
     /* Filter configuration Error */
-    Error_Handler();
+    NVIC_SystemReset();
   }
 
   /* Start the CAN peripheral */
   if (HAL_CAN_Start(&hcan1) != HAL_OK)
   {
     /* Start Error */
-    Error_Handler();
+    NVIC_SystemReset();
   }
 
   /* Activate CAN RX notification */
+  disable_interrupts();
   if (HAL_CAN_ActivateNotification(&hcan1,
               CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_TX_MAILBOX_EMPTY | CAN_IT_ERROR) != HAL_OK)
   {
     /* Notification Error */
-    Error_Handler();
+    NVIC_SystemReset();
   }
 
   enable_interrupts();

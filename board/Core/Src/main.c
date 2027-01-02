@@ -28,6 +28,7 @@
 #include "libc.h"
 
 #include "early_init.h"
+#include "startup_clock.h"
 
 #include "stm32f1xx_it.c.h"
 #include "gitversion.h"
@@ -40,12 +41,17 @@
 #include "operating_state.h"
 #include "maintenance.h"
 
+#ifdef CANFILTER_ACC_REFERENCE
+#ifndef GATEWAY_HOST_TEST
+#error "ACC reference requires the simulated CAN gateway"
+#endif
 #define F_ACC_SPEED_LOCKOUT   (1 << 2)
 #define F_LOW_SPEED_LEAD      (1 << 3)
-#define F_MIRROR_ACC_MSG      (1 << 5)
-#define F_SET_DISTANCE_REQ    (1 << 6)
 
 #define DEFAULT_FEATURES (F_ACC_SPEED_LOCKOUT | F_MIRROR_ACC_MSG | F_SET_DISTANCE_REQ)
+#else
+#define DEFAULT_FEATURES FILTER_PROFILE
+#endif
 static volatile Operation operation;
 static Watchdog watchdog;
 static volatile uint32_t timer_heartbeat, last_timer_ms, rx_done[2], tx_done[2];
@@ -269,7 +275,6 @@ CAN_HandleTypeDef *can_handles[] = {&hcan1, &hcan2};
 
 /* Private function prototypes -----------------------------------------------*/
 #ifndef GATEWAY_HOST_TEST
-void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_CAN1_Init(void);
 static void MX_CAN2_Init(void);
@@ -400,6 +405,9 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   if (acc_control_timeout < MAX_ACC_CONTROL_TIMEOUT)
   {
     acc_control_timeout += 10U;
+#ifndef CANFILTER_ACC_REFERENCE
+    if (!control_filter_stream_fresh(last_timer_ms)) acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+#endif
     if (acc_control_timeout >= MAX_ACC_CONTROL_TIMEOUT) control_expire_commands();
   }
 
@@ -537,7 +545,9 @@ static void service_gateway(void)
 #ifndef DEBUG
     if (HAL_IWDG_Refresh(&hiwdg) != HAL_OK) Error_Handler();
 #endif
-    if (crash_state == CRASH_STATE_PENDING && sample.now >= 120000U) {
+    if (crash_state == CRASH_STATE_PENDING && sample.now >= 120000U &&
+        (operation.mode == STATE_NORMAL || operation.mode == STATE_PASSTHROUGH ||
+         operation.mode == STATE_STOCK_MIRROR)) {
       reset_crash_state();
     }
   }
@@ -554,6 +564,19 @@ static void service_gateway(void)
     acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
     EXIT_CRITICAL();
   }
+}
+
+/* A mirror is never a free-running beacon. It comes only from a verified
+ * radar message. Primary traffic gets the first and the last mailbox. */
+static void try_mirror_radar_acc(const uint8_t data[8])
+{
+  CanQueue *out = &can_queues[0];
+  if (!can_queue_empty(out) || HAL_CAN_GetTxMailboxesFreeLevel(&hcan1) <= 1U) return;
+  CANMessage copy = {.Id = CAN_FILTER_ACC_CONTROL_COPY, .Size = 8};
+  memcpy(copy.Data, data, 7);
+  copy.Data[7] = toyota_checksum(copy.Id, copy.Data, 8);
+  if (can_push(out, &copy)) process_can(0, false);
+  else ++can_send_errs;
 }
 
 void can_rx(uint8_t can_number, uint32_t fifo)
@@ -590,12 +613,41 @@ void can_rx(uint8_t can_number, uint32_t fifo)
     }
 
     CANMessage to_fwd = {0};
+    const bool standard_data = RxHeader.IDE == CAN_ID_STD && RxHeader.RTR == CAN_RTR_DATA;
+    const bool radar_acc = standard_data && can_number == 1U && RxHeader.StdId == 0x343U;
+#ifdef CANFILTER_ACC_REFERENCE
+    const bool filtering = operation.mode == STATE_NORMAL;
+#else
+    const bool filtering = operation.mode == STATE_NORMAL && operation.features == FILTER_PROFILE;
+#endif
+    if (filtering && standard_data && can_number == 0U &&
+        (RxHeader.StdId == 0x1D3U || RxHeader.StdId == 0xB4U ||
+         RxHeader.StdId == 0x1D2U || RxHeader.StdId == 0x245U)) {
+      // Reject a bad input for freshness even when it cannot be forwarded.
+      const uint32_t now = HAL_GetTick();
+      control_observe_vehicle(RxHeader.StdId, RxData, RxHeader.DLC, now);
+#ifndef CANFILTER_ACC_REFERENCE
+      if (acc_control_timeout < MAX_ACC_CONTROL_TIMEOUT && !control_filter_stream_fresh(now)) {
+        acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+      }
+#endif
+    }
+    // Keep the hold across mode changes. The idle check tests the expected
+    // length before touching the payload, including a DLC above eight.
+    if (standard_data && can_number == 1 && (RxHeader.StdId == 0x344 || RxHeader.StdId == 0x283) &&
+        !control_pre_collision_idle(RxHeader.StdId, RxData, RxHeader.DLC, HAL_GetTick())) {
+      aeb_timeout = 0;
+      acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+    }
     if (RxHeader.DLC > sizeof(RxData)) {
+      if (filtering && radar_acc) {
+        control_expire_commands();
+        acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+      }
       operation.traffic_seen = true;
       ++can_rx_errs;
       continue;
     }
-    const bool standard_data = RxHeader.IDE == CAN_ID_STD && RxHeader.RTR == CAN_RTR_DATA;
     const bool diagnostic = standard_data && can_number == 0 &&
         RxHeader.StdId == CAN_FILTER_ISOTP_RX && RxHeader.DLC == 8U;
     if (standard_data && can_number == 0 && RxHeader.StdId == CAN_FILTER_INPUT_MAGIC &&
@@ -647,32 +699,56 @@ void can_rx(uint8_t can_number, uint32_t fifo)
     }
 
     operation.traffic_seen = true;
+    const bool valid_radar_acc = radar_acc && RxHeader.DLC == 8U &&
+                                 RxData[7] == toyota_checksum(0x343U, RxData, 8U);
+    bool mirror = valid_radar_acc && operation.mode == STATE_STOCK_MIRROR;
     if (standard_data && operation.mode == STATE_NORMAL)
     {
-      const uint16_t features = operation.features;
       if (can_number == 0)
       {
-        const uint32_t now = HAL_GetTick();
-        if (RxHeader.StdId == CAN_FILTER_ACC_CONTROL && RxHeader.DLC == 8)
+        if (RxHeader.StdId == CAN_FILTER_ACC_CONTROL)
         {
+          // The translated protocol uses its own identifier for the input
+          // checksum. Never turn an invalid request into a valid 0x343.
+          if (RxHeader.DLC != 8U || RxData[7] != toyota_checksum(CAN_FILTER_ACC_CONTROL, RxData, 8U)) {
+            ++can_rx_errs;
+            continue;
+          }
+          // This address stays reserved even when translation is unavailable.
+#ifdef CANFILTER_ACC_REFERENCE
           if (aeb_timeout >= MAX_AEB_TIMEOUT)
           {
-            const control_queue_result result = control_queue_acc(RxData, now);
-            if (result != CONTROL_REJECTED)
+            const control_queue_result result = control_queue_acc(RxData, HAL_GetTick());
+            if (result == CONTROL_CANCEL_REJECTED) {
+              acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+              ++can_send_errs;
+            } else if (result != CONTROL_REJECTED)
             {
               acc_control_timeout = 0;
               if (result == CONTROL_EVICTED_OLDEST)
                 ++can_overflow_cnt;
             }
           }
+#endif
           continue;
         }
         else if (RxHeader.StdId == 0x343 && RxHeader.DLC == 8)
         {
-          // A direct command is already on the vehicle bus.
-          if (aeb_timeout >= MAX_AEB_TIMEOUT && RxData[7] == toyota_checksum(0x343, RxData, 8))
+          // Already present on the vehicle bus. In stock mode it never
+          // grants control or suppresses the next factory ACC frame.
+          if (filtering && aeb_timeout >= MAX_AEB_TIMEOUT && RxData[7] == toyota_checksum(0x343, RxData, 8))
           {
-            acc_control_timeout = control_observe_direct(RxData, now) ? 0U : MAX_ACC_CONTROL_TIMEOUT;
+            const uint32_t now = HAL_GetTick();
+#ifdef CANFILTER_ACC_REFERENCE
+            const control_direct_result result = control_observe_direct(RxData, now);
+            if (result == CONTROL_DIRECT_CANCELLED) acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+            else if (result == CONTROL_DIRECT_ACTIVE) acc_control_timeout = 0;
+#else
+            const filter_observation stream = control_filter_observe_direct(RxData, now);
+            if (stream == FILTER_REFRESH) acc_control_timeout = 0;
+            else if (stream == FILTER_IDLE) acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+            // FILTER_CONTINUE preserves both deadlines on a direct cancel.
+#endif
           }
           continue;
         }
@@ -688,29 +764,32 @@ void can_rx(uint8_t can_number, uint32_t fifo)
           pre_collision_timeout = 0;
           continue;
         }
-        else if (RxHeader.StdId == 0x1D3 || RxHeader.StdId == 0xB4 ||
-                 RxHeader.StdId == 0x1D2 || RxHeader.StdId == 0x245)
-        {
-          control_observe_vehicle(RxHeader.StdId, RxData, RxHeader.DLC, now);
-        }
       }
+#ifndef CANFILTER_ACC_REFERENCE
+      else if (filtering && radar_acc)
+      {
+        mirror = valid_radar_acc;
+        if (valid_radar_acc && aeb_timeout >= MAX_AEB_TIMEOUT &&
+            control_radar_duplicate(RxData, HAL_GetTick())) {
+          // The direct command already occupied CAN1. Preserve the valid
+          // radar copy for identification without duplicating the command.
+          process_can(0, false);
+          try_mirror_radar_acc(RxData);
+          continue;
+        }
+        control_expire_commands();
+        acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+      }
+#else
       else
       // can 1
       {
+        const uint16_t features = operation.features;
         const uint32_t now = HAL_GetTick();
-        if (RxHeader.StdId == 0x344 || RxHeader.StdId == 0x283)
-        {
-          // Always forward the radar's original pre-collision frames.
-          if (!control_pre_collision_idle(RxHeader.StdId, RxData, RxHeader.DLC, now))
-          {
-            aeb_timeout = 0;
-            acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
-          }
-        }
-        else if (RxHeader.StdId == 0x343)
+        if (RxHeader.StdId == 0x343)
         {
           // Never turn a damaged radar frame into a valid rewritten request.
-          if (RxHeader.DLC != 8 || RxData[7] != toyota_checksum(0x343, RxData, 8))
+          if (!valid_radar_acc)
           {
             control_expire_commands();
             acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
@@ -720,16 +799,7 @@ void can_rx(uint8_t can_number, uint32_t fifo)
             // The optional mirror must not take the last free mailbox.
             process_can(fwd_can, false);
             CanQueue *out = &can_queues[fwd_can];
-            if ((features & F_MIRROR_ACC_MSG) && can_queue_empty(out) &&
-                HAL_CAN_GetTxMailboxesFreeLevel(can_handles[fwd_can]) > 1U)
-            {
-              to_fwd.Size = 8;
-              to_fwd.Id = CAN_FILTER_ACC_CONTROL_COPY;
-              memcpy(to_fwd.Data, RxData, 7);
-              to_fwd.Data[7] = toyota_checksum(CAN_FILTER_ACC_CONTROL_COPY, to_fwd.Data, 8);
-              can_send_errs += can_push(out, &to_fwd) ? 0U : 1U;
-              process_can(fwd_can, false);
-            }
+            if (features & F_MIRROR_ACC_MSG) try_mirror_radar_acc(RxData);
             const control_options options = {
               .speed_lockout = (features & F_ACC_SPEED_LOCKOUT) != 0,
               .fake_lead = (features & F_LOW_SPEED_LEAD) != 0,
@@ -744,7 +814,8 @@ void can_rx(uint8_t can_number, uint32_t fifo)
               acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
             if (action == CONTROL_DIRECT_ALREADY_SENT)
               continue;
-            if (action == CONTROL_UPDATE_CHECKSUM && can_queue_empty(out) &&
+            const bool translate_cancel = action == CONTROL_TRANSLATE_CANCEL;
+            if ((action == CONTROL_UPDATE_CHECKSUM || translate_cancel) && can_queue_empty(out) &&
                 HAL_CAN_GetTxMailboxesFreeLevel(can_handles[fwd_can]) > 0U)
             {
               to_fwd.Id = RxHeader.StdId;
@@ -753,10 +824,16 @@ void can_rx(uint8_t can_number, uint32_t fifo)
               to_fwd.Data[7] = toyota_checksum(0x343, candidate, 8);
               if (can_push(out, &to_fwd)) {
                 process_can(fwd_can, false);
+                if (translate_cancel) {
+                  control_expire_commands();
+                  acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+                }
                 continue;
               }
             }
-            // If all mailboxes are busy, retain the unchanged radar frame.
+            // Send the original on congestion. Count each missed cancellation
+            // opportunity, and retry only on a fresh eligible radar frame.
+            if (translate_cancel) ++can_send_errs;
           }
         }
 
@@ -813,6 +890,7 @@ void can_rx(uint8_t can_number, uint32_t fifo)
         //  SG_ FRDREV : 39|32@0+ (1,0) [0|0] "" CGW
 
       } // can 1
+#endif
 
     }
 
@@ -821,7 +899,12 @@ void can_rx(uint8_t can_number, uint32_t fifo)
     to_fwd.remote = RxHeader.RTR == CAN_RTR_REMOTE;
     to_fwd.Id = to_fwd.extended ? RxHeader.ExtId : RxHeader.StdId;
     if (!to_fwd.remote) memcpy(to_fwd.Data, RxData, to_fwd.Size);
-    can_send_errs += can_push(&can_queues[fwd_can], &to_fwd) ? 0U : 1U;
+    if (!can_push(&can_queues[fwd_can], &to_fwd)) {
+      ++can_send_errs;
+    } else if (mirror) {
+      process_can(fwd_can, false);
+      try_mirror_radar_acc(RxData);
+    }
   } // while (true)
 
   process_can(fwd_can, false);
@@ -883,30 +966,18 @@ int main(void)
   /* MCU Configuration--------------------------------------------------------*/
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_DeInit();
+  if (HAL_DeInit() != HAL_OK || !startup_clock()) Error_Handler();
 
-  HAL_Init();
-
-  /* USER CODE BEGIN Init */
-
-  /* USER CODE END Init */
-
-  /* Configure the system clock */
-  SystemClock_Config();
-
-  /* USER CODE BEGIN SysInit */
-
-  /* USER CODE END SysInit */
-
-  /* Initialize all configured peripherals */
+  /* SysTick is live for HAL timeouts. Start the release watchdog before
+     waiting for either CAN controller to acknowledge initialization. */
+#ifndef DEBUG
+  MX_IWDG_Init();
+#endif
   MX_GPIO_Init();
   MX_CAN1_Init();
   MX_CAN2_Init();
   MX_TIM6_Init();
 
-#ifndef DEBUG
-  MX_IWDG_Init();
-#endif
   /* USER CODE BEGIN 2 */
 
   /* Configure the CAN Filter */
@@ -932,20 +1003,6 @@ int main(void)
   if (HAL_CAN_Start(&hcan1) != HAL_OK)
   {
     /* Start Error */
-    Error_Handler();
-  }
-
-  /* Activate CAN RX notification */
-  if (HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING |
-              CAN_IT_RX_FIFO1_MSG_PENDING |
-              CAN_IT_TX_MAILBOX_EMPTY |
-              CAN_IT_ERROR |
-              CAN_IT_LAST_ERROR_CODE |
-              CAN_IT_RX_FIFO0_OVERRUN | CAN_IT_RX_FIFO1_OVERRUN |
-              CAN_IT_BUSOFF | CAN_IT_ERROR_PASSIVE |
-              CAN_IT_ERROR_WARNING) != HAL_OK)
-  {
-    /* Notification Error */
     Error_Handler();
   }
 
@@ -980,21 +1037,18 @@ int main(void)
     Error_Handler();
   }
 
-  /* Activate CAN RX notification */
-  if (HAL_CAN_ActivateNotification(&hcan2, CAN_IT_RX_FIFO0_MSG_PENDING |
-              CAN_IT_RX_FIFO1_MSG_PENDING |
-              CAN_IT_TX_MAILBOX_EMPTY |
-              CAN_IT_ERROR |
-              CAN_IT_LAST_ERROR_CODE |
-              CAN_IT_RX_FIFO0_OVERRUN | CAN_IT_RX_FIFO1_OVERRUN |
-              CAN_IT_BUSOFF | CAN_IT_ERROR_PASSIVE |
-              CAN_IT_ERROR_WARNING) != HAL_OK)
+  /* All HAL waits above need SysTick. Defer gateway callbacks until both
+     controllers, the timer and the watchdog accounting are ready. */
+  disable_interrupts();
+  const uint32_t notifications = CAN_IT_RX_FIFO0_MSG_PENDING | CAN_IT_RX_FIFO1_MSG_PENDING |
+      CAN_IT_TX_MAILBOX_EMPTY | CAN_IT_ERROR | CAN_IT_LAST_ERROR_CODE |
+      CAN_IT_RX_FIFO0_OVERRUN | CAN_IT_RX_FIFO1_OVERRUN |
+      CAN_IT_BUSOFF | CAN_IT_ERROR_PASSIVE | CAN_IT_ERROR_WARNING;
+  if (HAL_CAN_ActivateNotification(&hcan1, notifications) != HAL_OK ||
+      HAL_CAN_ActivateNotification(&hcan2, notifications) != HAL_OK)
   {
-    /* Notification Error */
     Error_Handler();
   }
-
-  /* Configure Transmission process */
 
   /* USER CODE END 2 */
   if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK)
@@ -1023,65 +1077,6 @@ int main(void)
 }
 
 /**
-  * @brief System Clock Configuration
-  * @retval None
-  */
-void SystemClock_Config(void)
-{
-  LL_FLASH_SetLatency(LL_FLASH_LATENCY_2);
-  while(LL_FLASH_GetLatency()!= LL_FLASH_LATENCY_2)
-  {
-  }
-  LL_RCC_HSE_Enable();
-
-   /* Wait till HSE is ready */
-  while(LL_RCC_HSE_IsReady() != 1)
-  {
-
-  }
-  LL_RCC_LSI_Enable();
-
-   /* Wait till LSI is ready */
-  while(LL_RCC_LSI_IsReady() != 1)
-  {
-
-  }
-  LL_RCC_PLL_ConfigDomain_SYS(LL_RCC_PLLSOURCE_PLL2_DIV_5, LL_RCC_PLL_MUL_9);
-  LL_RCC_PLL_ConfigDomain_PLL2(LL_RCC_HSE_PREDIV2_DIV_5, LL_RCC_PLL2_MUL_8);
-  LL_RCC_PLL2_Enable();
-
-   /* Wait till PLL is ready */
-  while(LL_RCC_PLL2_IsReady() != 1)
-  {
-
-  }
-  LL_RCC_PLL_Enable();
-
-   /* Wait till PLL is ready */
-  while(LL_RCC_PLL_IsReady() != 1)
-  {
-
-  }
-  LL_RCC_SetAHBPrescaler(LL_RCC_SYSCLK_DIV_1);
-  LL_RCC_SetAPB1Prescaler(LL_RCC_APB1_DIV_2);
-  LL_RCC_SetAPB2Prescaler(LL_RCC_APB2_DIV_1);
-  LL_RCC_SetSysClkSource(LL_RCC_SYS_CLKSOURCE_PLL);
-
-   /* Wait till System clock is ready */
-  while(LL_RCC_GetSysClkSource() != LL_RCC_SYS_CLKSOURCE_STATUS_PLL)
-  {
-
-  }
-  LL_SetSystemCoreClock(72000000);
-
-   /* Update the time base */
-  if (HAL_InitTick (TICK_INT_PRIORITY) != HAL_OK)
-  {
-    Error_Handler();
-  }
-}
-
-/**
   * @brief CAN1 Initialization Function
   * @param None
   * @retval None
@@ -1104,7 +1099,8 @@ static void MX_CAN1_Init(void)
   hcan1.Init.AutoWakeUp = DISABLE;
   hcan1.Init.AutoRetransmission = ENABLE;
   hcan1.Init.ReceiveFifoLocked = DISABLE;
-  hcan1.Init.TransmitFifoPriority = DISABLE;
+  /* Request order prevents a refilled low mailbox overtaking an older frame. */
+  hcan1.Init.TransmitFifoPriority = ENABLE;
 
 #if 0
   hcan1.Init.Prescaler = 4;
@@ -1149,7 +1145,7 @@ static void MX_CAN2_Init(void)
   hcan2.Init.AutoWakeUp = DISABLE;
   hcan2.Init.AutoRetransmission = ENABLE;
   hcan2.Init.ReceiveFifoLocked = DISABLE;
-  hcan2.Init.TransmitFifoPriority = DISABLE;
+  hcan2.Init.TransmitFifoPriority = ENABLE;
 
 #if 0
   hcan2.Init.Prescaler = 4;

@@ -55,7 +55,7 @@ static void test_diagnostics(void)
     5,0,0,0, 6,0,0,0, 7,0,0,0, 8,0,0,0, 9,0,0,0, 10,0,0,0, 1,2,0,0
   };
   const uint8_t expected_health[12] = {
-    1,8,10,STATE_FAULT,CONFIG_RECOVERED,SAVE_DENIED,7,1,0x60,0,0xCD,0xAB
+    3,8,10,STATE_FAULT,CONFIG_RECOVERED,SAVE_DENIED,7,1,0x60,0,0xCD,0xAB
   };
   const uint8_t expected_status[8] = {0x8A,4,5,9,10,1,2,0xBE};
   uint8_t signature[128] = {0};

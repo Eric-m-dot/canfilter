@@ -287,6 +287,45 @@ static void test_invalid(void)
   assert(step(NEW) == CONFIG_FULL && !mutations());
 }
 
+static void test_initial_record_recognition(void)
+{
+  /* The first append cannot skip a slot or write beyond an erased header.
+     Reject sparse data even when all of page B is erased. */
+  for (unsigned i = 1; i < RECORD; ++i) {
+    setup(256, 0);
+    pages[A][i] = 0x1234U;
+    expect_load(CONFIG_CORRUPT, UINT16_MAX);
+    assert(step(NEW) == CONFIG_CORRUPT && !unlocks);
+  }
+  setup(256, 0);
+  pages[A][RECORD] = 0xC35AU;
+  expect_load(CONFIG_CORRUPT, UINT16_MAX);
+  setup(256, 1);
+  pages[A][0] = 0xC35BU;  /* Partial magic followed by programmed data. */
+  pages[A][1] = 0x0100U;
+  expect_load(CONFIG_CORRUPT, UINT16_MAX);
+  setup(256, 0);
+  encode(pages[A], 2U, NEW);
+  pages[A][7] = UINT16_MAX;  /* A first append cannot start at generation 2. */
+  expect_load(CONFIG_CORRUPT, UINT16_MAX);
+  encode(pages[A], 1U, NEW);
+  pages[A][6] ^= 1U;
+  pages[A][7] = 1U;  /* A partial commit requires a verified CRC. */
+  expect_load(CONFIG_CORRUPT, UINT16_MAX);
+
+  /* Repeated interruptions can leave different prefixes. An inverse of
+     0xffff is intentionally skipped when the requested feature mask is 0. */
+  setup(256, 0);
+  pages[A][0] = 0xC35BU;
+  pages[A][RECORD] = 0xC35AU;
+  encode(&pages[A][2 * RECORD], 1U, 0U);
+  pages[A][3 * RECORD - 1] = 1U;
+  expect_load(CONFIG_EMPTY, UINT16_MAX);
+  assert(save(NEW) == CONFIG_OK);
+  expect_load(CONFIG_OK, NEW);
+  assert(!erases[A]);
+}
+
 static void test_corruption_and_wrap(void)
 {
   uint16_t record[RECORD];
@@ -521,6 +560,7 @@ int main(void)
   test_migration();
   test_layout();
   test_invalid();
+  test_initial_record_recognition();
   test_corruption_and_wrap();
   test_wear();
   test_context();

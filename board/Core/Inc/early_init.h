@@ -57,8 +57,8 @@ void early_initialization(void) {
 
   // setup interrupt table
   SCB->VTOR = (uint32_t)&g_pfnVectors;
-
-  HAL_Init();
+  __DSB();
+  __ISB();
 
   // early GPIOs float everything
   early_gpio_float();

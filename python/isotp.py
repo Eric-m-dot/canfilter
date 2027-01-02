@@ -44,8 +44,8 @@ def recv(panda, cnt, addr, nbus, deadline=None):
     kmsgs = nmsgs[-256:]
   return ret
 
-def isotp_recv_subaddr(panda, addr, bus, sendaddr, subaddr):
-  msg = recv(panda, 1, addr, bus)[0]
+def isotp_recv_subaddr(panda, addr, bus, sendaddr, subaddr, deadline=None):
+  msg = recv(panda, 1, addr, bus, deadline)[0]
 
   # TODO: handle other subaddr also communicating
   assert msg[0] == subaddr
@@ -60,7 +60,7 @@ def isotp_recv_subaddr(panda, addr, bus, sendaddr, subaddr):
     panda_send(panda, sendaddr, CONTINUE, bus)
 
     idx = 1
-    for mm in recv(panda, (tlen - len(dat) + 5) // 6, addr, bus):
+    for mm in recv(panda, (tlen - len(dat) + 5) // 6, addr, bus, deadline):
       assert mm[0] == subaddr
       assert mm[1] == (0x20 | (idx & 0xF))
       dat += mm[2:]
@@ -82,13 +82,11 @@ def isotp_send(panda, x, addr, bus=0, recvaddr=None, subaddr=None, rate=None, de
     recvaddr = addr + 8
 
   if len(x) <= 7 and subaddr is None:
-    #panda.can_send(addr, msg(x), bus)
     panda_send(panda, addr, msg(x), bus)
   elif len(x) <= 6 and subaddr is not None:
-    #panda.can_send(addr, bytes([subaddr]) + msg(x)[0:7], bus)
-    panda_send(panda, nddr, bytes([subaddr]) + msg(x)[0:7], bus)
+    panda_send(panda, addr, bytes([subaddr]) + msg(x)[0:7], bus)
   else:
-    if subaddr:
+    if subaddr is not None:
       ss = bytes([subaddr, 0x10 + (len(x) >> 8), len(x) & 0xFF]) + x[0:5]
       x = x[5:]
     else:
@@ -97,7 +95,7 @@ def isotp_send(panda, x, addr, bus=0, recvaddr=None, subaddr=None, rate=None, de
     idx = 1
     sends = []
     while len(x) > 0:
-      if subaddr:
+      if subaddr is not None:
         sends.append(((bytes([subaddr, 0x20 + (idx & 0xF)]) + x[0:6]).ljust(8, b"\x00")))
         x = x[6:]
       else:
@@ -107,26 +105,29 @@ def isotp_send(panda, x, addr, bus=0, recvaddr=None, subaddr=None, rate=None, de
 
     # actually send
     panda_send(panda, addr, ss, bus)
-    rr = recv(panda, 1, recvaddr, bus, deadline)[0]
-    if rr.find(b"\x30\x01") != -1:
-      for s in sends[:-1]:
-        panda_send(panda, addr, s, 0)
-        rr = recv(panda, 1, recvaddr, bus, deadline)[0]
-      panda_send(panda, addr, sends[-1], 0)
-    else:
-      if rate is None:
-        panda.can_send_many([(addr, None, s, bus) for s in sends])
+    prefix = b"" if subaddr is None else bytes([subaddr])
+    offset = 0
+    while offset < len(sends):
+      rr = recv(panda, 1, recvaddr, bus, deadline)[0]
+      if len(rr) < len(prefix) + 3 or not rr.startswith(prefix + b"\x30"):
+        raise ValueError("Expected ISO-TP clear-to-send frame")
+      block_size = rr[len(prefix) + 1] or len(sends)
+      block = sends[offset:offset + block_size]
+      if len(block) > 1 and rate is None:
+        panda.can_send_many([(addr, None, s, bus) for s in block])
       else:
-        for dat in sends:
+        for dat in block:
           panda_send(panda, addr, dat, bus)
-          time.sleep(rate)
+          if rate is not None:
+            time.sleep(rate)
+      offset += len(block)
 
 def isotp_recv(panda, addr, bus=0, sendaddr=None, subaddr=None, bs=0, st=0, deadline=None):
   if sendaddr is None:
     sendaddr = addr - 8
 
   if subaddr is not None:
-    dat = isotp_recv_subaddr(panda, addr, bus, sendaddr, subaddr)
+    dat = isotp_recv_subaddr(panda, addr, bus, sendaddr, subaddr, deadline)
   else:
     msg = recv(panda, 1, addr, bus, deadline)[0]
 
@@ -138,9 +139,7 @@ def isotp_recv(panda, addr, bus=0, sendaddr=None, subaddr=None, bs=0, st=0, dead
       # consecutive
       idx = 1
       if bs > 0:
-        bs_byte = chr(bs).encode('ascii')
-        st_byte = chr(st).encode('ascii')
-        CONTINUE = b"\x30" + bs_byte + st_byte + b"\x00" * 5
+        CONTINUE = bytes([0x30, bs, st]) + b"\x00" * 5
         while (tlen - len(dat) + 6) // 7 > 0:
           panda_send(panda, sendaddr, CONTINUE, bus)
           cnt = min((tlen - len(dat) + 6) // 7, bs)

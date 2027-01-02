@@ -1,6 +1,8 @@
 """Standalone Phase 4 bench report. Rendering does not recompute the verdict."""
 from html import escape
 
+from .protocol import MASK_MODES, MASK_NAMES
+
 
 _CSS = """
 * { box-sizing:border-box }
@@ -116,7 +118,7 @@ def _startup(result):
         ('Observed seconds', f'{startup["elapsed_s"]} / {startup["required_s"]}'),
         ('Expected revision', startup['expected_revision']),
         ('Expected mask', f'0x{mask:04X}'),
-        ('Expected mode', 'Passthrough' if mask & 0x10 else 'Normal'),
+        ('Expected mode', MASK_NAMES.get(mask, 'Unknown')),
     ])
     confirmations = ''
     if 'power' in result:
@@ -136,18 +138,19 @@ def _startup(result):
 def _snapshots(snapshots):
     if not snapshots:
         return '<p class="muted">No diagnostic snapshots recorded. Filter health was not verified.</p>'
-    modes = {0: 'Starting', 1: 'Normal', 2: 'Passthrough', 3: 'Maintenance', 4: 'Fault'}
+    modes = {0: 'Starting', 1: 'Normal', 2: 'Passthrough', 3: 'Maintenance', 4: 'Fault', 5: 'Stock + mirror'}
     rows = []
     for snap in snapshots:
         mask = snap['mask']
-        fields = (snap['revision'], modes.get(snap['mode'], snap['mode']),
+        mode = MASK_NAMES[mask] if MASK_MODES.get(mask) == snap['mode'] else modes.get(snap['mode'], snap['mode'])
+        fields = (snap['revision'], snap['health_version'], mode,
                   f'0x{mask:04X}' if isinstance(mask, int) else mask, snap['uptime_ms'],
                   snap['starts'], f'0x{snap["reset_flags"]:02X}', snap['received'], snap['rx_errors'], snap['send_errors'],
                   snap['can_errors'], snap['overflows'])
         cells = ''.join(f'<td>{_text(value)}</td>' for value in fields)
         rows.append(f'<tr><th scope="row">{_text(snap["stage"])}</th>{cells}</tr>')
     return f"""<div class="scroll"><table class="snap" aria-label="Filter diagnostics">
-    <thead><tr><th>Stage</th><th>Revision</th><th>Mode</th><th>Mask</th><th>Uptime (ms)</th>
+    <thead><tr><th>Stage</th><th>Revision</th><th>Health version</th><th>Mode</th><th>Mask</th><th>Uptime (ms)</th>
     <th>Starts</th><th>Reset flags</th><th>RX</th><th>RX errors</th><th>TX errors</th><th>CAN errors</th><th>Overflow</th></tr></thead>
     <tbody>{''.join(rows)}</tbody></table></div>
     <p class="muted">Counters are cumulative within a boot. RX includes diagnostic requests.
