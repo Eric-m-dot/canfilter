@@ -23,14 +23,15 @@ FEATURE_PASSTHRU  = 16
 FEATURE_MIRROR_MSG = 32
 FEATURE_SET_DISTANCE= 64
 
-HEALTH_VERSION = 3
+HEALTH_VERSION = 6
+_STARTUP_SELECTIONS = ('DISABLED', 'LISTENING', 'FILTER', 'STOCK_TIMEOUT', 'STOCK_LOSS', 'STOCK_RESET')
+STOCK_PROFILE = 0
 FILTER_PROFILE = FEATURE_MIRROR_MSG | FEATURE_SET_DISTANCE
-STOCK_MIRROR_PROFILE = 0x00B0  # Exact temporary profile, never a saved feature bit.
+_LEGACY_STOCK_MIRROR = 0x00B0  # Read-only decoding of older firmware.
 PROFILE_MODES = {
+  STOCK_PROFILE: 'NORMAL',
   FILTER_PROFILE: 'NORMAL',
-  0: 'NORMAL',
   FEATURE_PASSTHRU: 'PASSTHROUGH',
-  STOCK_MIRROR_PROFILE: 'STOCK_MIRROR',
 }
 
 def panda_isotp_send(pd, addr, dat, bus, recvaddr=None, subaddr=None):
@@ -173,7 +174,8 @@ class CanFilter(object):
     return ch.transact(dat)
 
   @staticmethod
-  def get_state(panda):
+  def get_state(panda, *, include_health=False):
+    """Read state. Paired health v5 or v6 identifies the selection fields in the old padding."""
     ch = FilterHandle(panda)
     dat = b'\x02'
     st = ch.transact(dat)
@@ -226,7 +228,7 @@ class CanFilter(object):
           ]
 
           d[x[1]] = {}
-          if r[i] == STOCK_MIRROR_PROFILE:
+          if r[i] == _LEGACY_STOCK_MIRROR:
             d[x[1]]["STOCKMIRROR"] = True
           for f in fl:
             if (f[0] & r[i]) != 0:
@@ -238,17 +240,31 @@ class CanFilter(object):
 
         i += 1
 
+    if include_health:
+      health = CanFilter.get_health(panda)
+      if health['active_features'] != r[2]:
+        raise ValueError('State and health feature masks disagree')
+      d['health'] = health
+      if health['health_version'] in (5, HEALTH_VERSION):
+        # Only v5 could lock to stock on a startup timeout. Its code stays reserved.
+        reserved = health['health_version'] == HEALTH_VERSION and st[58] == 3
+        if st[0] != 1 or reserved or st[58] >= len(_STARTUP_SELECTIONS) or st[59] & ~1:
+          raise ValueError('Unsupported state version, startup selection or late command flags')
+        d['startup_selection'] = _STARTUP_SELECTIONS[st[58]]
+        d['late_command'] = bool(st[59])
     return d
 
   @staticmethod
   def get_health(panda):
     """Read the Phase 1 diagnostic extension without changing legacy get_state()."""
     data = FilterHandle(panda).transact(bytes([3]))
-    if len(data) != 12 or data[0] not in (1, 2, HEALTH_VERSION):
+    if len(data) != 12 or data[0] not in (1, 2, 3, 4, 5, HEALTH_VERSION):
       raise ValueError("Unsupported CAN filter health response")
     _, flags, count, mode, loaded, result, seq, blocked, active, requested = struct.unpack('<8BHH', data)
     causes = ('PIN', 'POWER', 'SOFTWARE', 'IWDG', 'WWDG', 'LOW_POWER')
-    states = ('INITIALIZING', 'NORMAL', 'PASSTHROUGH', 'MAINTENANCE', 'FAULT', 'STOCK_MIRROR')
+    states = ('INITIALIZING', 'NORMAL', 'PASSTHROUGH', 'MAINTENANCE', 'FAULT')
+    if data[0] < 4:
+      states += ('STOCK_MIRROR',)
     codes = dict(enumerate(('OK', 'EMPTY', 'FULL', 'CORRUPT', 'INVALID', 'LAYOUT_ERROR',
                             'UNLOCK_ERROR', 'ERASE_ERROR', 'PROGRAM_ERROR', 'VERIFY_ERROR',
                             'LOCK_ERROR', 'RECOVERED', 'CONTEXT_ERROR')))
@@ -270,18 +286,16 @@ class CanFilter(object):
   def set_features(panda, features, save):
     """Request one exact profile on an isolated bench. The firmware checks its quiet window."""
     if type(features) is not int or features not in PROFILE_MODES:
-      raise ValueError("Choose a single FILTER, STOCK, PASSTHRU or STOCKMIRROR profile")
+      raise ValueError("Choose STOCK, FILTER or diagnostic PASSTHRU")
     if type(save) not in (bool, int) or save not in (0, 1):
       raise ValueError("Save must be 0 (temporary) or 1 (flash)")
-    if save and features == STOCK_MIRROR_PROFILE:
-      raise ValueError("STOCKMIRROR is temporary only")
+    if save and features not in (STOCK_PROFILE, FILTER_PROFILE):
+      raise ValueError("Diagnostic PASSTHRU is temporary only")
     initial = CanFilter.get_health(panda)
     if initial['health_version'] != HEALTH_VERSION:
       raise ValueError(f"Configuration requires firmware with health version {HEALTH_VERSION}")
     if PROFILE_MODES.get(initial['active_features']) != initial['mode'] or initial['request_status'] == 'PENDING':
       raise ValueError("Check the current feature mask, operating mode and pending save")
-    if save and initial['active_features'] == STOCK_MIRROR_PROFILE:
-      raise ValueError("Cannot save while STOCKMIRROR is active")
     v = struct.pack('>BH', save, features)
     d = b"\xce\xfa\xad\xde\x1f" + v
     panda.can_send(CAN_FILTER_ADDR_MAGIC, d, 0)

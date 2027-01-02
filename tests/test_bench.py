@@ -20,7 +20,7 @@ from bench import app, usb
 from bench import __main__ as cli
 from bench.engine import Failure, Measurements
 from bench.protocol import (FLOW, FORWARDING, REQUEST, RESPONSE, STATUS, Frame, Interrupted,
-                            permitted, query, request)
+                            permitted, query, request, snapshot)
 from bench.simulator import Simulator
 
 
@@ -78,9 +78,9 @@ class BenchTests(unittest.TestCase):
         result = self.exercise(progress=lambda *args: events.append(args))
         self.open_pair.assert_not_called()
         self.assertEqual(result["verdict"], "PASS")
-        self.assertEqual(result["startup"]["expected_mask"], 0x0060)
+        self.assertEqual(result["startup"]["expected_mask"], 0x0000)
         self.assertEqual({(s["mask"], s["mode"], s["health_version"]) for s in result["snapshots"]},
-                         {(0x0060, 1, 3)})
+                         {(0x0000, 1, 6)})
         self.assertEqual([c["matched"] for c in result["cases"]], [100, 100, 200])
         self.assertEqual(events[-1], ("S3", 200, 200))
         self.assertEqual(result["counts"]["echo"], 480)
@@ -275,7 +275,7 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(startup["required_s"], 130)
         self.assertGreaterEqual(startup["elapsed_s"], 130)
         self.assertEqual(startup["expected_revision"], "00000000")
-        self.assertEqual(startup["expected_mask"], 0x0060)
+        self.assertEqual(startup["expected_mask"], 0x0000)
         self.assertEqual(events[:131], [("Startup", i, 130) for i in range(131)])
         self.assertEqual(events[131], ("S1", 1, 100))
         boot = result["snapshots"][:-6]
@@ -292,24 +292,26 @@ class BenchTests(unittest.TestCase):
         self.assertTrue(all(row["port"] == "A" for row in self.tx[:first]))
 
     def test_startup_wrong_firmware_or_intended_settings(self):
-        for settings in (dict(expected_revision="deadbeef"), dict(expected_mask=0x0010), dict(expected_mask=0)):
+        for settings in (dict(expected_revision="deadbeef"), dict(expected_mask=0x0010), dict(expected_mask=0x0060)):
             with self.subTest(settings=settings):
                 self.assert_startup_blocked(self.fake_run(Simulator(), **settings))
                 self.assertEqual(len(self.tx), 4)
 
     def test_old_firmware_with_matching_mask_cannot_pass_startup(self):
-        for version in (1, 2):
-            for mask in (0, 0x0060):
+        for version in (1, 2, 3, 4, 5):
+            for mask in (0, 0x0060, 0x0010):
                 with self.subTest(version=version, mask=mask):
                     link = Simulator(mask=mask)
                     alter_reply(link, "health", 0, bytes([version]))
                     result = self.fake_run(link, expected_mask=mask)
                     self.assert_startup_blocked(result)
-                    self.assertIn("health version 3", result["reason"])
+                    self.assertIn("health version 6", result["reason"])
+                    self.assertEqual("startup_selection" in result["snapshots"][0], version == 5)
+                    self.assertEqual("late_command" in result["snapshots"][0], version == 5)
                     self.assertEqual(len(self.tx), 4)
 
     def test_startup_blocks_legacy_masks_even_when_diagnostics_agree(self):
-        for mask in (0x0004, 0x0020, 0x0040, 0x0064, 0x0074, 0x0100):
+        for mask in (0x0004, 0x0020, 0x0040, 0x0064, 0x0074, 0x00B0, 0x0100):
             with self.subTest(mask=mask):
                 link = Simulator()
                 alter_reply(link, "state", 2, struct.pack("<H", mask))
@@ -321,8 +323,8 @@ class BenchTests(unittest.TestCase):
 
     def test_simulated_profiles_keep_transmit_plan_read_only(self):
         baseline = None
-        for mask, mode, label in ((0x0060, 1, "Radar filtering"), (0x0000, 1, "Stock ACC"),
-                                  (0x0010, 2, "Quiet passthrough"), (0x00B0, 5, "Stock + mirror")):
+        for mask, mode, label in ((0x0000, 1, "STOCK (factory ACC)"), (0x0060, 1, "FILTER (automatic)"),
+                                  (0x0010, 2, "PASSTHRU (temporary)")):
             with self.subTest(mask=mask):
                 result = self.exercise(app.Config(expected_mask=mask))
                 self.open_pair.assert_not_called()
@@ -330,34 +332,118 @@ class BenchTests(unittest.TestCase):
                 self.assertEqual(result["counts"]["status"], 40 if mode == 1 else 0)
                 self.assertEqual({(s["mask"], s["mode"]) for s in result["snapshots"]}, {(mask, mode)})
                 self.assertIn(f"<td>{label}</td><td>0x{mask:04X}</td>", self.html)
-                if mask == 0x00B0:
+                self.assertFalse(any(s["late_command"] for s in result["snapshots"]))
+                selections = [s["startup_selection"] for s in result["snapshots"]]
+                if mask == 0x0060:
+                    self.assertEqual(selections, ["LISTENING"] * 20)
+                    self.assertIn("<td>LISTENING</td>", self.html)
+                    self.assertNotIn("<td>STOCK_TIMEOUT</td>", self.html)
+                else:
+                    self.assertEqual(set(selections), {"DISABLED"})
+                if mask == 0x0010:
                     self.assertEqual({(s["requested_mask"], s["save_result"]) for s in result["snapshots"]},
-                                     {(0x00B0, 0x83)})
+                                     {(0x0010, 0x83)})
+                else:
+                    self.assertEqual({(s["loaded"], s["save_result"]) for s in result["snapshots"]},
+                                     {(1 if mask == 0 else 0, 0x80)})
                 requests = [(r["port"], r["can_id"], r["data_hex"]) for r in self.tx]
                 if baseline is None:
                     baseline = requests
                 self.assertEqual(requests, baseline)
 
+    def test_filter_listens_without_a_deadline_and_rejects_unknown_state(self):
+        link = Simulator(mask=0x0060)
+        for clock in (0, 59.999, 60, 130, 3600, 86400):
+            link.clock = clock
+            sample = snapshot("test", link.state(), link.health())
+            self.assertEqual(sample["startup_selection"], "LISTENING")
+        for code, name in ((2, "FILTER"), (4, "STOCK_LOSS"), (5, "STOCK_RESET")):
+            state = link.state()[:58] + bytes((code, int(code != 2)))
+            sample = snapshot("test", state, link.health())
+            self.assertEqual(sample["startup_selection"], name)
+            self.assertIs(sample["late_command"], code != 2)
+        for offset, value in ((58, 3), (58, 6), (59, 2)):
+            link = Simulator(mask=0x0060)
+            alter_reply(link, "state", offset, bytes([value]))
+            self.assert_startup_blocked(self.fake_run(link, expected_mask=0x0060))
+
+    def test_stock_timeout_is_readable_only_on_v5(self):
+        link = Simulator(mask=0x0060)
+        old_health = b"\x05" + link.health()[1:]
+        state = link.state()[:58] + b"\x03\x00"
+        self.assertEqual(snapshot("test", state, old_health)["startup_selection"], "STOCK_TIMEOUT")
+        with self.assertRaises(Interrupted):
+            snapshot("test", state, link.health())
+
+    def test_filter_requires_cold_selection_observation(self):
+        for flags in (0, 1, 4, 0x22):
+            with self.subTest(flags=flags):
+                link = Simulator(mask=0x0060)
+                alter_reply(link, "health", 1, bytes([flags]))
+                self.assert_startup_blocked(self.fake_run(link, expected_mask=0x0060))
+        link = Simulator(mask=0x0060)
+        alter_reply(link, "health", 2, b"\x02")
+        self.assert_startup_blocked(self.fake_run(link, expected_mask=0x0060))
+        link = Simulator(mask=0x0060)
+        link.clock = 60
+        result = self.fake_run(link, expected_mask=0x0060)
+        self.assert_startup_blocked(result)
+        self.assertIn("bench observation", result["reason"])
+        self.assertEqual(result["snapshots"][0]["startup_selection"], "LISTENING")
+        link = Simulator(mask=0x0060)
+        alter_reply(link, "health", 1, b"\x07")  # POR plus PIN and software
+        self.assertEqual(self.fake_run(link, expected_mask=0x0060)["verdict"], "PASS")
+
+    def test_unexpected_selection_and_late_commands_fail(self):
+        for mask, after, code in ((0, 0, 1), (0x10, 0, 1), (0x60, 0, 2), (0x60, 0, 5),
+                                  (0x60, 60, 2), (0x60, 70, 4)):
+            with self.subTest(mask=mask, after=after, code=code):
+                link = Simulator(mask=mask)
+                alter_reply(link, "state", 58, bytes([code]), after=after)
+                self.assert_startup_blocked(self.fake_run(link, expected_mask=mask), "FAIL")
+        for after in (65, 131):
+            with self.subTest(after=after):
+                link = Simulator(mask=0x0060)
+                alter_reply(link, "state", 58, b"\x04\x01", after=after)
+                result = self.fake_run(link, expected_mask=0x0060)
+                self.assertEqual(result["verdict"], "FAIL")
+                self.assertIn("late ACC command", result["reason"])
+                self.assertTrue(result["snapshots"][-1]["late_command"])
+                self.assertIn("<td>STOCK_LOSS</td><td>Yes</td>", self.html)
+
     def test_inconsistent_mask_mode_or_temporary_selection_stops_before_markers(self):
-        for mask, mode in ((0x00B0, 1), (0x00B0, 2), (0x0010, 5), (0x0060, 5), (0, 5)):
+        for mask, mode in ((0x0010, 1), (0x0060, 2), (0x0010, 5), (0x0060, 5), (0, 5)):
             with self.subTest(mask=mask, mode=mode):
                 link = Simulator(mask=mask)
                 alter_reply(link, "health", 3, bytes([mode]))
                 self.assert_startup_blocked(self.fake_run(link, expected_mask=mask))
-        for offset, data in ((5, b"\x80"), (5, b"\0"), (10, b"\x10\0")):
+        for offset, data in ((5, b"\x80"), (5, b"\0"), (10, b"\x00\0"), (10, b"\xB0\0")):
             with self.subTest(offset=offset, data=data):
-                link = Simulator(mask=0x00B0)
+                link = Simulator(mask=0x0010)
                 alter_reply(link, "health", offset, data)
-                result = self.fake_run(link, expected_mask=0x00B0)
+                result = self.fake_run(link, expected_mask=0x0010)
                 self.assert_startup_blocked(result)
                 self.assertIn("temporary selection", result["reason"])
 
+    def test_filter_requires_saved_or_explicit_selection(self):
+        link = Simulator(mask=0x0060)
+        alter_reply(link, "health", 4, b"\x01")  # EMPTY, no request at boot
+        self.assert_startup_blocked(self.fake_run(link, expected_mask=0x0060))
+        for result in (0, 0x83):
+            with self.subTest(save_result=result):
+                link = Simulator(mask=0x0060)
+                alter_reply(link, "health", 4, bytes([1, result, 1]))
+                self.assert_startup_blocked(self.fake_run(link, expected_mask=0x0060))
+                link = Simulator(mask=0x0060)
+                alter_reply(link, "health", 4, bytes([1, result, 1]))
+                alter_reply(link, "health", 10, b"\x60\0")
+                self.assertEqual(self.fake_run(link, expected_mask=0x0060)["verdict"], "PASS")
+
     def test_startup_matching_passthrough_and_retained_boot_count(self):
-        link = Simulator()
+        link = Simulator(mask=0x0010)
         # PIN, POR and software reset flags can coexist on a healthy boot.
-        alter_reply(link, "health", 1, bytes([7, 3, 2, 0]))
-        alter_reply(link, "health", 8, b"\x10\0")
-        alter_reply(link, "state", 1, bytes.fromhex("021000deadbeef"))
+        alter_reply(link, "health", 1, bytes([7, 3]))
+        alter_reply(link, "state", 4, bytes.fromhex("deadbeef"))
         result = self.fake_run(link, expected_revision="deadbeef", expected_mask=0x0010)
         self.assertEqual(result["verdict"], "PASS")
         self.assertEqual(result["snapshots"][-1]["mode"], 2)
@@ -642,14 +728,13 @@ class PoweredSessionTests(unittest.TestCase):
         for revision in ("", "1234567", "12345678a", "1234567z", " 12345678"):
             with self.assertRaises(ValueError):
                 live(expected_revision=revision)
-        for mask in (-4, 0x80, 0x01, 0x04, 0x20, 0x40, 0x64, 0x74, 0x10064, "0x64", False):
+        for mask in (-4, 0x80, 0x01, 0x04, 0x20, 0x40, 0x64, 0x74, 0xB0, 0x10064, "0x64", False):
             with self.assertRaises(ValueError):
                 live(expected_mask=mask)
         self.assertEqual(app.parse_mask("0000"), 0)
         self.assertEqual(app.parse_mask("0060"), 0x60)
         self.assertEqual(app.parse_mask("0x0010"), 0x10)
-        self.assertEqual(app.parse_mask("0x00b0"), 0xB0)
-        for mask in ("-0x01", "0064", "0x0074", "0x00B4", "0x0030"):
+        for mask in ("-0x01", "0064", "0x0074", "0x00b0", "0x00B4", "0x0030"):
             with self.assertRaises(ValueError):
                 app.parse_mask(mask)
         with self.assertRaises(ValueError):
@@ -696,17 +781,17 @@ class InterfaceTests(unittest.TestCase):
                 args = ["bench", mode]
                 if mode == "run":
                     args += ["--backend", "slcan", "--a", "COM3", "--b", "COM4", "--revision", "00000000", "--isolated"]
-                for mask in (None, "0x0060", "0000", "0010", "00b0"):
+                for mask in (None, "0x0060", "0000", "0010"):
                     argv = args + (["--mask", mask] if mask else [])
                     with self.subTest(mode=mode, mask=mask), patch.object(sys, "argv", argv):
                         self.assertEqual(cli.main(), 0)
-                        self.assertEqual(call.call_args.args[0].expected_mask, int(mask or "60", 16))
+                        self.assertEqual(call.call_args.args[0].expected_mask, int(mask or "00", 16))
 
     def test_cli_rejects_legacy_masks_before_power_or_usb(self):
         args = ["bench", "run", "--backend", "slcan", "--a", "COM3", "--b", "COM4",
                 "--revision", "00000000", "--isolated", "--mask"]
         with patch.object(cli, "_live") as powered, redirect_stderr(io.StringIO()):
-            for mask in ("0x0064", "0074"):
+            for mask in ("0x0064", "0074", "00b0"):
                 with patch.object(sys, "argv", [*args, mask]), self.assertRaises(SystemExit) as exc:
                     cli.main()
                 self.assertEqual(exc.exception.code, 2)

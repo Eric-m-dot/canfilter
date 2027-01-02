@@ -148,14 +148,14 @@ static void remove_expired(uint32_t now)
   }
 }
 
-static bool cancel_requested(const uint8_t *data)
+bool control_cancel_requested(const uint8_t *data)
 {
   return (data[3] & 0x01U) != 0U; // ACC_CONTROL.CANCEL_REQ, distinct from cut-in.
 }
 
 static bool cancel_pending(void)
 {
-  return commands.count && cancel_requested(commands.queue[commands.head].data);
+  return commands.count && control_cancel_requested(commands.queue[commands.head].data);
 }
 
 bool control_filter_stream_fresh(uint32_t now)
@@ -172,7 +172,7 @@ filter_observation control_filter_observe_direct(const uint8_t data[8], uint32_t
   // The cancel is already on CAN1. Cruise engagement can change while
   // sunnypilot keeps sending on the same schedule. Keep only the prior
   // observation's timestamp. No acceleration payload is stored or replayed.
-  if (cancel_requested(data)) {
+  if (control_cancel_requested(data)) {
     return control_filter_stream_fresh(now) ? FILTER_CONTINUE : FILTER_IDLE;
   }
   if (!control_filter_ready(now)) {
@@ -183,11 +183,16 @@ filter_observation control_filter_observe_direct(const uint8_t data[8], uint32_t
   return FILTER_REFRESH;
 }
 
+bool control_radar_priority(const uint8_t data[8])
+{
+  return control_cancel_requested(data) || (data[2] & 0x0CU) || (data[3] & 0x02U);
+}
+
 bool control_radar_duplicate(const uint8_t data[8], uint32_t now)
 {
   /* Never discard factory cancellation, malfunction, dirty radar or cut-in
    * indications. Expire the old observation so it cannot resume on recovery. */
-  if (cancel_requested(data) || (data[2] & 0x0CU) || (data[3] & 0x02U)) {
+  if (control_radar_priority(data)) {
     control_expire_commands();
     return false;
   }
@@ -199,7 +204,7 @@ control_direct_result control_observe_direct(const uint8_t data[8], uint32_t now
 {
   // A cancel was already delivered on the vehicle bus. Release both command
   // sources immediately, without opening another duplicate-suppression window.
-  if (cancel_requested(data)) {
+  if (control_cancel_requested(data)) {
     control_expire_commands();
     return CONTROL_DIRECT_CANCELLED;
   }
@@ -216,7 +221,7 @@ control_queue_result control_queue_acc(const uint8_t data[8], uint32_t now)
   remove_expired(now);
   // A fresh cancellation owns the queue until submission or expiry. Neither
   // later non-cancels nor a full ring can postpone or evict it.
-  if (cancel_requested(data)) {
+  if (control_cancel_requested(data)) {
     control_expire_commands();
     if (!control_filter_ready(now)) return CONTROL_CANCEL_REJECTED;
   } else if (cancel_pending() || fresh(&commands.direct, now, CONTROL_ACC_TIMEOUT_MS) ||
@@ -257,7 +262,7 @@ control_action control_handle_acc(uint8_t data[8], uint32_t now, bool inhibited,
                                   const control_options *options)
 {
   // A validated factory cancellation takes priority over either controller.
-  if (cancel_requested(data)) {
+  if (control_cancel_requested(data)) {
     control_expire_commands();
     return CONTROL_FORWARD_CANCEL;
   }
@@ -286,7 +291,7 @@ control_action control_handle_acc(uint8_t data[8], uint32_t now, bool inhibited,
     if (options->copy_distance) {
       data[2] = (data[2] & 0xEFU) | (radar_status & 0x10U);
     }
-    if (cancel_requested(data)) return CONTROL_TRANSLATE_CANCEL;
+    if (control_cancel_requested(data)) return CONTROL_TRANSLATE_CANCEL;
     remove_oldest();
     apply_speed_lockout(data, options->speed_lockout && stock_type != 1U, now);
     return CONTROL_UPDATE_CHECKSUM;

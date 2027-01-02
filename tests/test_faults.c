@@ -238,7 +238,9 @@ static void test_fatal_errors(void)
 int main(void)
 {
   ticks = UINT32_MAX - 49U;
-  fixture_start(F_FORCE_PASSTHRU);
+  fixture_start(STOCK_PROFILE);
+  operation_request(&operation, F_FORCE_PASSTHRU, 0, BENCH_SETTLE_MS);
+  assert(operation.mode == STATE_PASSTHROUGH);
   test_timing();
   for (unsigned bus = 0; bus < 2; ++bus) {
     test_controller(bus);

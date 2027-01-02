@@ -26,6 +26,11 @@ static void fixture_start(uint16_t features)
   isotp_reset(&diagnostic_link);
   boot_count = 1;
   operation_start(&operation, features, CONFIG_OK, boot_count);
+#ifndef CANFILTER_ACC_REFERENCE
+  boot_flags = 2U;
+  acc_startup_init(&acc_startup, boot_flags, boot_count);
+  poll_acc_startup(ticks, false);
+#endif
   crash_state = CRASH_STATE_PENDING;
   last_timer_ms = ticks;
   watchdog_start(&watchdog, ticks);

@@ -4,15 +4,15 @@ from struct import unpack_from
 
 BITRATE = 500_000
 STARTUP_SECONDS = 130
-NORMAL_MASK = 0x0060
 STOCK_MASK = 0x0000
+NORMAL_MASK = 0x0060  # FILTER. Both persistent profiles use operating mode 1.
 PASSTHROUGH_MASK = 0x0010
-STOCK_MIRROR_MASK = 0x00B0
-MASK_MODES = {NORMAL_MASK: 1, STOCK_MASK: 1, PASSTHROUGH_MASK: 2, STOCK_MIRROR_MASK: 5}
-MASK_NAMES = {NORMAL_MASK: "Radar filtering", STOCK_MASK: "Stock ACC",
-              PASSTHROUGH_MASK: "Quiet passthrough", STOCK_MIRROR_MASK: "Stock + mirror"}
+MASK_MODES = {STOCK_MASK: 1, NORMAL_MASK: 1, PASSTHROUGH_MASK: 2}
+MASK_NAMES = {STOCK_MASK: "STOCK (factory ACC)", NORMAL_MASK: "FILTER (automatic)",
+              PASSTHROUGH_MASK: "PASSTHRU (temporary)"}
 MASK_HELP = ", ".join(f"0x{mask:04X} {name}" for mask, name in MASK_NAMES.items())
-HEALTH_VERSION = 3
+HEALTH_VERSION = 6
+SELECTIONS = ("DISABLED", "LISTENING", "FILTER", "STOCK_TIMEOUT", "STOCK_LOSS", "STOCK_RESET")
 SAVE_TEMPORARY = 0x83
 IDS = {"A": 0x123, "B": 0x456}
 OPPOSITE = {"A": "B", "B": "A"}
@@ -97,7 +97,7 @@ def query(service, send, receive):
             raise Interrupted("Diagnostic sequence mismatch.")
         payload.extend(part[1:])
         seq += 1
-    versions = (1, 2, HEALTH_VERSION) if service == 3 else (1,)
+    versions = (1, 2, 3, 4, 5, HEALTH_VERSION) if service == 3 else (1,)
     if payload[0] not in versions:
         raise Interrupted("Unsupported diagnostic format.")
     return bytes(payload[:length])
@@ -106,12 +106,20 @@ def query(service, send, receive):
 def snapshot(stage, state, health):
     if state[2:4] != health[8:10]:
         raise Interrupted("State and health feature masks disagree.")
+    selection = {}
+    # Health v5 added selection fields. Only v5 could emit STOCK_TIMEOUT.
+    if health[0] in (5, HEALTH_VERSION):
+        reserved = health[0] == HEALTH_VERSION and state[58] == 3
+        if reserved or state[58] >= len(SELECTIONS) or state[59] & ~1:
+            raise Interrupted("Unknown startup selection or late command flags.")
+        selection = dict(startup_selection=SELECTIONS[state[58]], late_command=bool(state[59]))
     return dict(stage=stage, revision=state[4:8].hex(), health_version=health[0],
                 mode=health[3], crash_state=state[1],
                 can1=state[56], can2=state[57],
                 loaded=health[4], save_result=health[5], sequence=health[6], blocked=health[7],
                 requested_mask=int.from_bytes(health[10:12], "little"),
                 starts=health[2], reset_flags=health[1], mask=int.from_bytes(health[8:10], "little"),
+                **selection,
                 **{name: unpack_from("<I", state, offset)[0] for name, offset in (
                     ("uptime_ms", 8), ("rx_errors", 28), ("send_errors", 32),
                     ("received", 36), ("can_errors", 48), ("overflows", 52))})

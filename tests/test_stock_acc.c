@@ -53,7 +53,7 @@ static void fresh_inputs(void)
 
 static void test_legacy_settings(void)
 {
-  assert(DEFAULT_FEATURES == FILTER_PROFILE);
+  assert(DEFAULT_FEATURES == STOCK_PROFILE);
   ticks = BENCH_SETTLE_MS;
   /* Every valid old feature combination, including recovered records. */
   for (uint16_t saved = 0; saved <= 0x7CU; saved += 4U) {
@@ -62,14 +62,15 @@ static void test_legacy_settings(void)
       assert(operation.features == FILTER_PROFILE && operation.mode == STATE_NORMAL);
       continue;
     }
-    const uint16_t active = saved & F_FORCE_PASSTHRU;
+    const uint16_t active = STOCK_PROFILE;
     fixture_start(saved);
     assert(operation.features == active);
     operation_start(&operation, saved, CONFIG_RECOVERED, 1);
     assert(operation.features == active);
-    assert(operation.mode == (active ? STATE_PASSTHROUGH : STATE_NORMAL));
+    assert(operation.mode == STATE_NORMAL);
     if (saved != active) {
       for (uint8_t persist = 0; persist <= 1; ++persist) {
+        if (!persist && saved == F_FORCE_PASSTHRU) continue; /* Diagnostic only. */
         /* Exercise persistent denial while an ordinary save would be eligible. */
         assert(bench_window(&operation, ticks));
         expect_consumed(CAN_FILTER_INPUT_MAGIC,

@@ -6,8 +6,8 @@ import sys
 from threading import Event, Thread
 import time
 
-from .app import Config, discover, parse_mask, run, worker
-from .protocol import MASK_HELP, NORMAL_MASK, SCENARIOS
+from .app import Config, discover, parse_mask, review_acc, run, worker
+from .protocol import MASK_HELP, SCENARIOS, STOCK_MASK
 
 
 def _confirm_power(phase, message, confirmation, stop):
@@ -76,6 +76,11 @@ def main():
     commands.add_parser("gui", help="open the desktop app in simulation mode (default)")
     sim = commands.add_parser("simulate", help="test the runner without USB devices")
     sim.add_argument("--scenario", choices=SCENARIOS, default="pass")
+    review = commands.add_parser("check-acc", help="V1e offline field review, no USB", allow_abbrev=False)
+    review.add_argument("--mask", required=True, type=parse_mask,
+                        help=f"Recorded profile. {MASK_HELP}. For FILTER, use only captures taken while LISTENING.")
+    review.add_argument("--ingress", required=True, help="Synchronized filter inputs in candump -L or CSV")
+    review.add_argument("--egress", required=True, help="Synchronized filter outputs in candump -L or CSV")
     for mode, help_text in (("devices", "list candidates without sending CAN frames"),
                             ("calibrate", "check a direct cable with the filter removed"),
                             ("run", "test CAN1 (A) and CAN2 (B) on separate buses")):
@@ -90,8 +95,8 @@ def main():
             cmd.add_argument("--revision", required=True, dest="expected_revision",
                              help="first eight hex digits of the installed release commit")
     for cmd in (sim, commands.choices["run"]):
-        cmd.add_argument("--mask", default=NORMAL_MASK, type=parse_mask, dest="expected_mask",
-                         help=f"Expected profile only. {MASK_HELP}. Default 0x{NORMAL_MASK:04X}.")
+        cmd.add_argument("--mask", default=STOCK_MASK, type=parse_mask, dest="expected_mask",
+                         help=f"Expected profile only. {MASK_HELP}. Default 0x{STOCK_MASK:04X}.")
     args = parser.parse_args()
     if args.mode in (None, "gui"):
         from .gui import launch
@@ -106,15 +111,19 @@ def main():
         print("Candidates (verify A and B manually)", ", ".join(devices) or "none")
         return 0 if len(devices) >= 2 else 2
     try:
-        config = Config(**vars(args))
-        path, result = _live(config) if config.mode == "run" else run(config)
+        if args.mode == "check-acc":
+            path, result = review_acc(args.ingress, args.egress, args.mask)
+        else:
+            config = Config(**vars(args))
+            path, result = _live(config) if config.mode == "run" else run(config)
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     if "startup" in result:
         startup = result["startup"]
         print("Startup", startup["verdict"], f'{startup["elapsed_s"]}/{startup["required_s"]} seconds')
     for case in result["cases"]:
-        print(case["name"], case["verdict"], f'{case["matched"]}/{case["expected"]} matched')
+        note = " " + case["detail"] if args.mode == "check-acc" and case["seen"] else ""
+        print(case["name"], case["verdict"], f'{case["matched"]}/{case["expected"]} matched{note}')
     print(result["verdict"], result["reason"])
     print(path)
     return {"PASS": 0, "FAIL": 1, "INCONCLUSIVE": 2}[result["verdict"]]

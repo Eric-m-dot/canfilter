@@ -3,12 +3,12 @@ from collections import deque
 from dataclasses import replace
 from struct import pack, pack_into
 
-from .protocol import (FLOW, HEALTH_VERSION, MASK_MODES, NORMAL_MASK, OPPOSITE,
-                       REQUEST, RESPONSE, SAVE_TEMPORARY, STATUS, STOCK_MIRROR_MASK, Frame)
+from .protocol import (FLOW, HEALTH_VERSION, MASK_MODES, NORMAL_MASK, OPPOSITE, PASSTHROUGH_MASK,
+                       REQUEST, RESPONSE, SAVE_TEMPORARY, STATUS, STOCK_MASK, Frame)
 
 
 class Simulator:
-    def __init__(self, scenario="pass", *, mask=NORMAL_MASK):
+    def __init__(self, scenario="pass", *, mask=STOCK_MASK):
         self.scenario = scenario
         self.mask = mask
         self.clock = 0.0
@@ -41,16 +41,21 @@ class Simulator:
         state[1] = int(self.clock < 120) if MASK_MODES[self.mask] == 1 else 2
         pack_into("<H", state, 2, self.mask)
         # The temporary selection was made during the simulated quiet setup interval.
-        uptime = self.clock + (2 if self.mask == STOCK_MIRROR_MASK else 0)
-        pack_into("<I", state, 8, int(1000 * uptime))
+        uptime = self.clock + (2 if self.mask == PASSTHROUGH_MASK else 0)
+        uptime_ms = int(1000 * uptime)
+        pack_into("<I", state, 8, uptime_ms)
         pack_into("<I", state, 36, self.received)
         state[56:58] = bytes([2, 2])  # HAL_CAN_STATE_LISTENING
+        # No controller on the isolated bench. FILTER keeps listening throughout.
+        if self.mask == NORMAL_MASK:
+            state[58] = 1
         return bytes(state)
 
     def health(self):
-        temporary = self.mask == STOCK_MIRROR_MASK
-        loaded = 1 if self.mask == NORMAL_MASK or temporary else 0
-        return pack("<8BHH", HEALTH_VERSION, 0, 1, MASK_MODES[self.mask], loaded,
+        temporary = self.mask == PASSTHROUGH_MASK
+        # A blank unit boots STOCK. FILTER requires an explicit selection.
+        loaded = 1 if self.mask == STOCK_MASK or temporary else 0
+        return pack("<8BHH", HEALTH_VERSION, 0x02, 1, MASK_MODES[self.mask], loaded,
                     SAVE_TEMPORARY if temporary else 0x80, int(temporary), 0,
                     self.mask, self.mask if temporary else 0)
 

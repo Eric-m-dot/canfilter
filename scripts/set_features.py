@@ -9,22 +9,22 @@ def main():
   parser = argparse.ArgumentParser(
     description="Isolated bench only. Disconnect the vehicle, radar and other controllers. "
                 "Use an adapter already authorized for bench diagnostics. Panda safety settings are left unchanged.")
-  parser.add_argument("mode", choices=("FILTER", "STOCK", "PASSTHRU", "STOCKMIRROR"),
-                      help="radar filtering, factory ACC, silent passthrough or temporary stock ACC with mirror")
-  parser.add_argument("save", choices=("0", "1"), help="0 for temporary settings, 1 to save to flash")
+  parser.add_argument("mode", choices=("STOCK", "FILTER", "PASSTHRU"),
+                      help="factory ACC, automatic selection without a deadline after a cold boot, "
+                           "or temporary diagnostic passthrough")
+  parser.add_argument("save", choices=("0", "1"), help="0 for temporary use or 1 to save STOCK or FILTER")
   args = parser.parse_args()
   save = args.save == '1'
-  if args.mode == 'STOCKMIRROR' and save:
-    parser.error('STOCKMIRROR is temporary only')
+  if args.mode == 'PASSTHRU' and save:
+    parser.error('Diagnostic PASSTHRU is temporary only')
 
   # Validate the entire request before importing the adapter or opening USB.
   sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-  from canfilter import (CanFilter, FEATURE_PASSTHRU, FILTER_PROFILE, STOCK_MIRROR_PROFILE,
+  from canfilter import (CanFilter, FEATURE_PASSTHRU, FILTER_PROFILE, STOCK_PROFILE,
                          HEALTH_VERSION, PROFILE_MODES)
   from panda import Panda
 
-  features = {'FILTER': FILTER_PROFILE, 'STOCK': 0, 'PASSTHRU': FEATURE_PASSTHRU,
-              'STOCKMIRROR': STOCK_MIRROR_PROFILE}[args.mode]
+  features = {'STOCK': STOCK_PROFILE, 'FILTER': FILTER_PROFILE, 'PASSTHRU': FEATURE_PASSTHRU}[args.mode]
   expected_mode = PROFILE_MODES[features]
   p = Panda()
   deadline = time.monotonic() + 1.0
@@ -57,6 +57,9 @@ def main():
         status['active_features'] != features or status['mode'] != expected_mode):
       sys.exit(f"Configuration unconfirmed ({status['request_status']}). Active mode {status['mode']}.{warning}")
     print(f"{status['request_status']}   Profile {args.mode} (0x{features:04X})   Active mode {status['mode']}")
+    if args.mode == 'FILTER':
+      print("After a cold boot FILTER listens until a stream qualifies. Controller loss locks factory forwarding. "
+            "Use get_state.py --health to check the selection.")
     break
   else:
     sys.exit('No configuration acknowledgement. Check the active settings.' + warning)

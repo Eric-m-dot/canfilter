@@ -67,7 +67,8 @@ def check_build(folder, watchdog):
         require((name in symbols) == watchdog, f"{folder} unexpected linkage for {name}")
     for name in ("control_queue_acc", "control_handle_acc", "control_observe_direct"):
         require(name not in symbols, f"{folder} contains unsupported ACC control path {name}")
-    for name in ("control_pre_collision_idle", "toyota_checksum", "control_filter_observe_direct",
+    for name in ("acc_startup_init", "acc_startup_poll", "acc_startup_command",
+                 "control_pre_collision_idle", "toyota_checksum", "control_filter_observe_direct",
                  "control_filter_stream_fresh", "control_radar_duplicate"):
         require(name in symbols, f"{folder} missing {name}")
     require(len(signed) == len(raw) + len(VERSION_RECORD) + SIGNATURE_SIZE,

@@ -34,6 +34,7 @@
 #include "gitversion.h"
 #endif
 #include "control.h"
+#include "acc_startup.h"
 #include "can_queue.h"
 #include "diagnostics.h"
 #include "isotp.h"
@@ -50,9 +51,12 @@
 
 #define DEFAULT_FEATURES (F_ACC_SPEED_LOCKOUT | F_MIRROR_ACC_MSG | F_SET_DISTANCE_REQ)
 #else
-#define DEFAULT_FEATURES FILTER_PROFILE
+#define DEFAULT_FEATURES STOCK_PROFILE
 #endif
 static volatile Operation operation;
+#ifndef CANFILTER_ACC_REFERENCE
+static AccStartup acc_startup;
+#endif
 static Watchdog watchdog;
 static volatile uint32_t timer_heartbeat, last_timer_ms, rx_done[2], tx_done[2];
 static uint8_t boot_flags, boot_count;
@@ -327,6 +331,26 @@ void process_can(uint8_t can_number, bool tx_complete)
   EXIT_CRITICAL();
 }
 
+#ifndef CANFILTER_ACC_REFERENCE
+static bool automatic_profile(void)
+{
+  return operation.mode == STATE_NORMAL && operation.features == FILTER_PROFILE;
+}
+
+static void poll_acc_startup(uint32_t now, bool timer_tick)
+{
+  const AccSelection previous = acc_startup.selection;
+  acc_startup_poll(&acc_startup, now, timer_tick);
+  /* Test the old samples before a replacement can conceal an input gap. */
+  if (acc_startup.selection == ACC_LISTENING && acc_startup.streak &&
+      !control_filter_ready(now)) acc_startup_interrupt(&acc_startup);
+  if (previous == ACC_FILTER && acc_startup.selection != ACC_FILTER) {
+    control_expire_commands();
+    acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+  }
+}
+#endif
+
 static DiagnosticSnapshot diagnostic_snapshot(void)
 {
   DiagnosticSnapshot snapshot = {
@@ -340,6 +364,12 @@ static DiagnosticSnapshot diagnostic_snapshot(void)
     .transmitted = can_tx_cnt, .completed = can_txd_cnt, .errors = can_err_cnt,
     .overflows = can_overflow_cnt,
   };
+#ifndef CANFILTER_ACC_REFERENCE
+  if (automatic_profile()) {
+    snapshot.acc_selection = (uint8_t)acc_startup.selection;
+    snapshot.late_direct = acc_startup.late_direct;
+  }
+#endif
   return snapshot;
 }
 
@@ -402,6 +432,9 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
   }
 
   // TIM6 runs at 100 Hz (10 ms).
+#ifndef CANFILTER_ACC_REFERENCE
+  poll_acc_startup(last_timer_ms, true);
+#endif
   if (acc_control_timeout < MAX_ACC_CONTROL_TIMEOUT)
   {
     acc_control_timeout += 10U;
@@ -546,8 +579,7 @@ static void service_gateway(void)
     if (HAL_IWDG_Refresh(&hiwdg) != HAL_OK) Error_Handler();
 #endif
     if (crash_state == CRASH_STATE_PENDING && sample.now >= 120000U &&
-        (operation.mode == STATE_NORMAL || operation.mode == STATE_PASSTHROUGH ||
-         operation.mode == STATE_STOCK_MIRROR)) {
+        (operation.mode == STATE_NORMAL || operation.mode == STATE_PASSTHROUGH)) {
       reset_crash_state();
     }
   }
@@ -618,7 +650,15 @@ void can_rx(uint8_t can_number, uint32_t fifo)
 #ifdef CANFILTER_ACC_REFERENCE
     const bool filtering = operation.mode == STATE_NORMAL;
 #else
-    const bool filtering = operation.mode == STATE_NORMAL && operation.features == FILTER_PROFILE;
+    /* Check inter-frame spacing and controller loss before processing this
+     * observation, even if the 10 ms timer callback has been delayed. */
+    const uint32_t received_ms = HAL_GetTick();
+    poll_acc_startup(received_ms, false);
+    const bool automatic = automatic_profile();
+    const bool filtering = automatic && (acc_startup.selection == ACC_LISTENING ||
+                                          acc_startup.selection == ACC_FILTER);
+    if (automatic && standard_data && RxHeader.StdId == 0x343U && RxHeader.DLC != 8U)
+      acc_startup_interrupt(&acc_startup);
 #endif
     if (filtering && standard_data && can_number == 0U &&
         (RxHeader.StdId == 0x1D3U || RxHeader.StdId == 0xB4U ||
@@ -627,6 +667,8 @@ void can_rx(uint8_t can_number, uint32_t fifo)
       const uint32_t now = HAL_GetTick();
       control_observe_vehicle(RxHeader.StdId, RxData, RxHeader.DLC, now);
 #ifndef CANFILTER_ACC_REFERENCE
+      if (acc_startup.selection == ACC_LISTENING && !control_filter_ready(now))
+        acc_startup_interrupt(&acc_startup);
       if (acc_control_timeout < MAX_ACC_CONTROL_TIMEOUT && !control_filter_stream_fresh(now)) {
         acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
       }
@@ -636,6 +678,9 @@ void can_rx(uint8_t can_number, uint32_t fifo)
     // length before touching the payload, including a DLC above eight.
     if (standard_data && can_number == 1 && (RxHeader.StdId == 0x344 || RxHeader.StdId == 0x283) &&
         !control_pre_collision_idle(RxHeader.StdId, RxData, RxHeader.DLC, HAL_GetTick())) {
+#ifndef CANFILTER_ACC_REFERENCE
+      acc_startup_interrupt(&acc_startup);
+#endif
       aeb_timeout = 0;
       acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
     }
@@ -701,7 +746,7 @@ void can_rx(uint8_t can_number, uint32_t fifo)
     operation.traffic_seen = true;
     const bool valid_radar_acc = radar_acc && RxHeader.DLC == 8U &&
                                  RxData[7] == toyota_checksum(0x343U, RxData, 8U);
-    bool mirror = valid_radar_acc && operation.mode == STATE_STOCK_MIRROR;
+    bool mirror = false;
     if (standard_data && operation.mode == STATE_NORMAL)
     {
       if (can_number == 0)
@@ -736,20 +781,31 @@ void can_rx(uint8_t can_number, uint32_t fifo)
         {
           // Already present on the vehicle bus. In stock mode it never
           // grants control or suppresses the next factory ACC frame.
+#ifdef CANFILTER_ACC_REFERENCE
           if (filtering && aeb_timeout >= MAX_AEB_TIMEOUT && RxData[7] == toyota_checksum(0x343, RxData, 8))
           {
             const uint32_t now = HAL_GetTick();
-#ifdef CANFILTER_ACC_REFERENCE
             const control_direct_result result = control_observe_direct(RxData, now);
             if (result == CONTROL_DIRECT_CANCELLED) acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
             else if (result == CONTROL_DIRECT_ACTIVE) acc_control_timeout = 0;
-#else
-            const filter_observation stream = control_filter_observe_direct(RxData, now);
-            if (stream == FILTER_REFRESH) acc_control_timeout = 0;
-            else if (stream == FILTER_IDLE) acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
-            // FILTER_CONTINUE preserves both deadlines on a direct cancel.
-#endif
           }
+#else
+          if (automatic) {
+            const bool valid = RxData[7] == toyota_checksum(0x343U, RxData, 8U);
+            if (!valid || control_cancel_requested(RxData)) {
+              acc_startup_interrupt(&acc_startup);
+            } else {
+              const bool ready = aeb_timeout >= MAX_AEB_TIMEOUT && control_filter_ready(received_ms);
+              acc_startup_command(&acc_startup, received_ms, ready);
+            }
+            if (valid && acc_startup.selection == ACC_FILTER && aeb_timeout >= MAX_AEB_TIMEOUT) {
+              const filter_observation stream = control_filter_observe_direct(RxData, received_ms);
+              if (stream == FILTER_REFRESH) acc_control_timeout = 0;
+              else if (stream == FILTER_IDLE) acc_control_timeout = MAX_ACC_CONTROL_TIMEOUT;
+              // FILTER_CONTINUE preserves both deadlines on a direct cancel.
+            }
+          }
+#endif
           continue;
         }
         // Keep telemetry for these inputs, but never substitute them for factory PCS.
@@ -769,8 +825,10 @@ void can_rx(uint8_t can_number, uint32_t fifo)
       else if (filtering && radar_acc)
       {
         mirror = valid_radar_acc;
-        if (valid_radar_acc && aeb_timeout >= MAX_AEB_TIMEOUT &&
-            control_radar_duplicate(RxData, HAL_GetTick())) {
+        if (!valid_radar_acc || control_radar_priority(RxData))
+          acc_startup_interrupt(&acc_startup);
+        if (acc_startup.selection == ACC_FILTER && valid_radar_acc &&
+            aeb_timeout >= MAX_AEB_TIMEOUT && control_radar_duplicate(RxData, received_ms)) {
           // The direct command already occupied CAN1. Preserve the valid
           // radar copy for identification without duplicating the command.
           process_can(0, false);
@@ -959,6 +1017,7 @@ int main(void)
   uint16_t initial = DEFAULT_FEATURES;
   ConfigResult loaded = configuration_load(&initial);
   operation_start(&operation, initial, loaded, boot_count);
+  acc_startup_init(&acc_startup, boot_flags, boot_count);
   crash_state = operation.mode == STATE_FAULT ? CRASH_STATE_PASSTHRU : CRASH_STATE_PENDING;
 
   /* USER CODE END 1 */
@@ -1051,6 +1110,9 @@ int main(void)
   }
 
   /* USER CODE END 2 */
+  /* TIM base initialization forces an update to load the prescaler. That
+   * event predates the first 10 ms interval and must not count as a tick. */
+  __HAL_TIM_CLEAR_FLAG(&htim6, TIM_FLAG_UPDATE);
   if (HAL_TIM_Base_Start_IT(&htim6) != HAL_OK)
   {
     /* Notification Error */

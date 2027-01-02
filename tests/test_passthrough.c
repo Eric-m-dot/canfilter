@@ -1,4 +1,4 @@
-/* Phase 4A. Exercise the same receive and TX paths used by the STM32 image. */
+/* Quiet diagnostic passthrough, isolation and radar traffic under pressure. */
 #include "gateway_fixture.h"
 #include <stdio.h>
 
@@ -23,59 +23,58 @@ static void select_profile(uint16_t value, uint8_t persist)
   fixture_receive(0, (CAN_RxHeaderTypeDef){.StdId=CAN_FILTER_INPUT_MAGIC, .DLC=8}, request);
 }
 
-static void start_stock(void)
+static void start_diagnostic(uint16_t profile)
 {
   ticks = BENCH_SETTLE_MS;
-  fixture_start(DEFAULT_FEATURES);
-  select_profile(STOCK_MIRROR_PROFILE, 0);
-  assert(operation.mode == STATE_STOCK_MIRROR && operation.result == SAVE_TEMPORARY);
-  assert(operation.features == 0x00B0 && operation.sequence == 1);
+  fixture_start(profile);
+  select_profile(F_FORCE_PASSTHRU, 0);
+  assert(operation.mode == STATE_PASSTHROUGH && operation.result == SAVE_TEMPORARY);
+  assert(operation.features == F_FORCE_PASSTHRU && operation.sequence == 1);
   count = 0;
 }
 
 static void test_selection(void)
 {
-  assert(!configuration_valid(STOCK_MIRROR_PROFILE));
-  fixture_start(DEFAULT_FEATURES);
-  ticks = BENCH_SETTLE_MS - 1;
-  select_profile(STOCK_MIRROR_PROFILE, 0);
-  assert(operation.result == SAVE_DENIED && operation.mode == STATE_NORMAL);
-  ++ticks;
-  select_profile(STOCK_MIRROR_PROFILE, 1);
-  assert(operation.result == CONFIG_INVALID && operation.mode == STATE_NORMAL);
-  select_profile(STOCK_MIRROR_PROFILE | 0x08U, 0);
-  assert(operation.result == CONFIG_INVALID && operation.mode == STATE_NORMAL);
-  select_profile(0x80, 0);
-  assert(operation.result == CONFIG_INVALID && operation.mode == STATE_NORMAL);
-  select_profile(STOCK_MIRROR_PROFILE, 0);
-  assert(operation.mode == STATE_STOCK_MIRROR);
-  select_profile(DEFAULT_FEATURES, 1);
-  assert(operation.result == SAVE_DENIED && operation.mode == STATE_STOCK_MIRROR);
-  select_profile(DEFAULT_FEATURES, 0);
-  assert(operation.result == SAVE_TEMPORARY && operation.mode == STATE_NORMAL);
-  ticks = BENCH_END_MS;
-  select_profile(STOCK_MIRROR_PROFILE, 0);
-  assert(operation.result == SAVE_DENIED && operation.mode == STATE_NORMAL);
+  const uint16_t profiles[] = {STOCK_PROFILE, FILTER_PROFILE};
+  for (unsigned i = 0; i < 2; ++i) {
+    uint16_t saved = profiles[i];
+    fixture_start(saved);
+    ticks = BENCH_SETTLE_MS - 1;
+    select_profile(F_FORCE_PASSTHRU, 0);
+    assert(operation.result == SAVE_DENIED && operation.features == saved);
+    ++ticks;
+    select_profile(F_FORCE_PASSTHRU, 1);
+    assert(operation.result == SAVE_DENIED && operation.features == saved);
+    for (uint8_t persist = 0; persist < 2; ++persist) {
+      select_profile(0xB0U, persist); /* No stock-plus-marker diagnostic profile. */
+      assert(operation.result == CONFIG_INVALID && operation.features == saved);
+    }
+    ticks = BENCH_END_MS;
+    select_profile(F_FORCE_PASSTHRU, 0);
+    assert(operation.result == SAVE_DENIED && operation.features == saved);
+    ticks = BENCH_SETTLE_MS;
+    fixture_receive(0, (CAN_RxHeaderTypeDef){.StdId=0x123, .DLC=8}, stock);
+    assert(destination == &hcan2 && operation.traffic_seen);
+    select_profile(F_FORCE_PASSTHRU, 0);
+    assert(operation.result == SAVE_DENIED && operation.features == saved);
 
-  start_stock();
-  uint8_t reply[12];
-  assert(isotp_on_message((uint8_t[]){3}, 1, reply, sizeof(reply)) == 12);
-  assert(reply[0] == 3 && reply[3] == 5 && reply[5] == SAVE_TEMPORARY);
-  assert(reply[8] == 0xB0 && reply[9] == 0 && !operation.traffic_seen);
-  fixture_receive(0, (CAN_RxHeaderTypeDef){.StdId=0x123, .DLC=8}, stock);
-  assert(destination == &hcan2 && operation.traffic_seen);
-  select_profile(DEFAULT_FEATURES, 0);
-  assert(operation.result == SAVE_DENIED && operation.mode == STATE_STOCK_MIRROR);
-  fixture_start(DEFAULT_FEATURES);
-  assert(operation.mode == STATE_NORMAL && operation.features == DEFAULT_FEATURES);
-  fixture_receive(0, (CAN_RxHeaderTypeDef){.StdId=0x123, .DLC=8}, stock);
-  select_profile(STOCK_MIRROR_PROFILE, 0);
-  assert(operation.result == SAVE_DENIED && operation.mode == STATE_NORMAL);
+    start_diagnostic(saved);
+    uint8_t reply[12];
+    assert(isotp_on_message((uint8_t[]){3}, 1, reply, sizeof(reply)) == 12);
+    assert(reply[0] == 6 && reply[3] == STATE_PASSTHROUGH && reply[5] == SAVE_TEMPORARY);
+    assert(reply[8] == 0x10 && reply[9] == 0 && !operation.traffic_seen);
+    assert(reply[10] == 0x10 && reply[11] == 0);
+    fixture_receive(1, radar, stock);
+    select_profile(saved, 0);
+    assert(operation.result == SAVE_DENIED && operation.mode == STATE_PASSTHROUGH);
+    fixture_start(saved);
+    assert(operation.mode == STATE_NORMAL && operation.features == saved);
+  }
 }
 
 static void test_identity(void)
 {
-  start_stock();
+  start_diagnostic(STOCK_PROFILE);
   on_tx = capture;
   /* Ordinary status and a free-running identification beacon are both absent. */
   for (unsigned i = 0; i < 50; ++i) {
@@ -84,10 +83,9 @@ static void test_identity(void)
   }
   assert(count == 0);
   fixture_receive(1, radar, stock);
-  assert(count == 2 && submitted[0].StdId == 0x343 && submitted[1].StdId == 0x2AA);
-  assert(submitted[0].DLC == 8 && submitted[1].DLC == 8);
-  assert(!memcmp(payload[0], stock, 8) && !memcmp(payload[1], stock, 7));
-  assert(payload[1][7] == 0x34); /* 0x02 + 0xAA + 8 + 0x80, low byte */
+  assert(count == 1 && submitted[0].StdId == 0x343);
+  assert(submitted[0].DLC == 8);
+  assert(!memcmp(payload[0], stock, 8));
   count = 0;
   uint8_t invalid[8];
   memcpy(invalid, stock, 8);
@@ -111,23 +109,23 @@ static void test_quiet_modes(void)
   const uint16_t legacy[] = {0x10, 0x30, 0x74};
   for (unsigned i = 0; i < sizeof(legacy)/sizeof(legacy[0]); ++i) {
     fixture_start(legacy[i]);
-    assert(operation.mode == STATE_PASSTHROUGH);
+    assert(operation.mode == STATE_NORMAL && operation.features == STOCK_PROFILE);
     unsigned before = sent;
     fixture_receive(1, radar, stock);
     assert(sent == before + 1 && last_tx.StdId == 0x343 && !memcmp(output, stock, 8));
   }
   fixture_start(DEFAULT_FEATURES);
-  operation_start(&operation, STOCK_MIRROR_PROFILE, CONFIG_OK, 1);
+  operation_start(&operation, 0x00B0U, CONFIG_OK, 1);
   assert(operation.mode == STATE_FAULT);  /* never boot from the volatile mask */
-  select_profile(STOCK_MIRROR_PROFILE, 0);
-  assert(operation.result == SAVE_DENIED);
+  select_profile(0x00B0U, 0);
+  assert(operation.result == CONFIG_INVALID);
   unsigned before = sent;
   fixture_receive(1, radar, stock);
   assert(sent == before + 1 && last_tx.StdId == 0x343);
   fixture_start(DEFAULT_FEATURES);
-  select_profile(F_FORCE_PASSTHRU, 1);
+  select_profile(FILTER_PROFILE, 1);
   assert(maintenance_begin(&operation, ticks, true, true));
-  select_profile(STOCK_MIRROR_PROFILE, 0);
+  select_profile(0x00B0U, 0);
   assert(operation.mode == STATE_MAINTENANCE);
   before = sent;
   fixture_receive(1, radar, stock);
@@ -139,7 +137,7 @@ static void test_pressure(void)
   consume_mailboxes = true;
   on_tx = capture;
   for (unsigned free_slots = 0; free_slots <= 3; ++free_slots) {
-    start_stock();
+    start_diagnostic(STOCK_PROFILE);
     hcan1.free = free_slots;
     fixture_receive(1, radar, stock);
     if (!free_slots) {
@@ -147,12 +145,12 @@ static void test_pressure(void)
       hcan1.free = 3;
       process_can(0, false);
     }
-    assert(count == (free_slots == 3 ? 2U : 1U));
+    assert(count == 1);
     assert(submitted[0].StdId == 0x343 && !memcmp(payload[0], stock, 8));
     assert(can_queue_empty(&can_queues[0]));
   }
   assert(!can_send_errs && !can_overflow_cnt);
-  start_stock();
+  start_diagnostic(STOCK_PROFILE);
   hcan1.free = 0;
   CANMessage other = {.Id=0x456, .Size=8};
   while (can_queue_available(&can_queues[0])) assert(can_push(&can_queues[0], &other));
@@ -167,6 +165,6 @@ int main(void)
   test_identity();
   test_quiet_modes();
   test_pressure();
-  puts("Stock mirror: temporary selection, identity, legacy modes and mailbox pressure passed");
+  puts("Diagnostic passthrough: temporary only, quiet forwarding, legacy masks and mailbox pressure passed");
   return 0;
 }

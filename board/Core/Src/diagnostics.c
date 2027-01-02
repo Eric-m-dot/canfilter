@@ -69,7 +69,8 @@ size_t diagnostic_reply(const DiagnosticSnapshot *s, uint8_t service,
       put32(out + 52, s->overflows);
       out[56] = s->can1;
       out[57] = s->can2;
-      out[58] = out[59] = 0;
+      out[58] = s->acc_selection;
+      out[59] = s->late_direct ? 1U : 0U;
       return DIAGNOSTIC_STATE_BYTES;
     case 3:
       if (capacity < DIAGNOSTIC_HEALTH_BYTES) return 0;

@@ -131,7 +131,8 @@ static void test_mixed_load(void)
   /* Suppress unsolicited status so the oracle only tracks pass-through data.
    * Alternate overload and recovery in each direction with staggered bursts.
    * This deterministic callback schedule does not model physical wire speed. */
-  operation_start(&operation, F_FORCE_PASSTHRU, CONFIG_OK, 1);
+  operation_start(&operation, STOCK_PROFILE, CONFIG_OK, 1);
+  operation_request(&operation, F_FORCE_PASSTHRU, 0, BENCH_SETTLE_MS);
   assert(operation.mode == STATE_PASSTHROUGH);
   for (unsigned step = 0; step < 12000U; ++step) {
     for (unsigned turn = 0; turn < 2; ++turn) {

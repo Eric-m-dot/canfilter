@@ -55,17 +55,18 @@ static void test_maintenance(void)
   ticks = BENCH_SETTLE_MS;
   request(1, 1);
   assert(operation.result == CONFIG_INVALID);
-  request(F_FORCE_PASSTHRU, 1);
+  request(FILTER_PROFILE, 1);
   assert(operation.result == SAVE_PENDING && !writes && operation.mode == STATE_NORMAL);
   request(0, 0);
-  assert(operation.requested == F_FORCE_PASSTHRU);
+  assert(operation.requested == FILTER_PROFILE);
   checkpoint();
-  assert(operation.mode == STATE_PASSTHROUGH && writes == 1 && operation.result == CONFIG_OK);
+  assert(operation.mode == STATE_NORMAL && writes == 1 && operation.result == CONFIG_OK);
+  assert(operation.features == FILTER_PROFILE);
   mock_result = CONFIG_PROGRAM_ERROR;
   request(0, 1);
   checkpoint();
-  assert(operation.mode == STATE_PASSTHROUGH && operation.result == CONFIG_PROGRAM_ERROR);
-  assert(operation.features == F_FORCE_PASSTHRU && writes == 2);
+  assert(operation.mode == STATE_NORMAL && operation.result == CONFIG_PROGRAM_ERROR);
+  assert(operation.features == FILTER_PROFILE && writes == 2);
   request(0, 0);
   assert(operation.mode == STATE_NORMAL && operation.result == SAVE_TEMPORARY);
   request(F_FORCE_PASSTHRU, 0);
@@ -103,7 +104,7 @@ static void test_checkpoint_spacing(void)
   operation_start(&operation, DEFAULT_FEATURES, CONFIG_OK, 1);
   ticks = BENCH_SETTLE_MS;
   watchdog_start(&watchdog, ticks);
-  request(F_FORCE_PASSTHRU, 1);
+  request(FILTER_PROFILE, 1);
   mock_result = CONFIG_PENDING;
   unsigned before = writes;
   checkpoint();
@@ -114,8 +115,10 @@ static void test_checkpoint_spacing(void)
   assert(writes == before + 1 && operation.result == SAVE_PENDING);
   mock_result = CONFIG_OK;
   checkpoint();
-  assert(writes == before + 2 && operation.mode == STATE_PASSTHROUGH);
+  assert(writes == before + 2 && operation.mode == STATE_NORMAL && operation.features == FILTER_PROFILE);
   assert(operation.result == CONFIG_OK);
+  request(F_FORCE_PASSTHRU, 0);
+  assert(operation.mode == STATE_PASSTHROUGH);
 }
 
 static void test_frames(void)
@@ -169,9 +172,7 @@ static void prepare_acc(void)
 #ifdef CANFILTER_ACC_REFERENCE
 #define FORWARDING_TEST_PROFILE DEFAULT_FEATURES
 #else
-/* Exercise ordinary forwarding between STOCK and PASSTHRU. FILTER cannot
- * be selected or deselected after operational traffic has started. */
-#define FORWARDING_TEST_PROFILE 0U
+#define FORWARDING_TEST_PROFILE STOCK_PROFILE
 #endif
 
 static void test_acc_forwarding(void)
@@ -194,6 +195,9 @@ static void test_acc_forwarding(void)
   receive(&hcan2, frame, stock);
   assert(sent == before + 1);
   request(F_FORCE_PASSTHRU, 0);
+#ifndef CANFILTER_ACC_REFERENCE
+  assert(operation.result == SAVE_DENIED && operation.features == STOCK_PROFILE);
+#endif
   hcan1.free = 3;
   process_can(0, false);
   assert(sent == before + 2 && memcmp(output, stock, 8) == 0);
@@ -348,15 +352,28 @@ static void test_pcs_hold(void)
   assert(aeb_timeout == MAX_AEB_TIMEOUT);
   for (unsigned pass = 0; pass < 2; ++pass) {
     for (unsigned invalid = 0; invalid < 2; ++invalid) {
-      prepare_acc_profile(FORWARDING_TEST_PROFILE);
-      if (pass) request(F_FORCE_PASSTHRU, 0);
+      if (pass) {
+        ticks = BENCH_SETTLE_MS;
+        operation_start(&operation, FORWARDING_TEST_PROFILE, CONFIG_OK, 1);
+        request(F_FORCE_PASSTHRU, 0);
+        assert(operation.mode == STATE_PASSTHROUGH);
+        aeb_timeout = MAX_AEB_TIMEOUT;
+        feed_acc_inputs();
+      } else {
+        prepare_acc_profile(FORWARDING_TEST_PROFILE);
+      }
       const uint32_t before = sent, errors = can_rx_errs;
       CAN_RxHeaderTypeDef pcs = {.StdId=invalid ? 0x344 : 0x283, .DLC=invalid ? 9 : 7};
       receive(&hcan2, pcs, changed);
       assert(aeb_timeout == 0 && can_rx_errs == errors + invalid);
       if (invalid) assert(sent == before);
       else assert(sent == before + 1 && last_tx.StdId == 0x283 && !memcmp(output, changed, 7));
-      if (pass) request(FORWARDING_TEST_PROFILE, 0);
+      if (pass) {
+        request(FORWARDING_TEST_PROFILE, 0);
+#ifndef CANFILTER_ACC_REFERENCE
+        assert(operation.mode == STATE_PASSTHROUGH && operation.result == SAVE_DENIED);
+#endif
+      }
       feed_acc_inputs();
       receive(&hcan2, acc, stock);
       assert(last_tx.StdId == 0x343 && !memcmp(output, stock, 8));
@@ -388,7 +405,7 @@ static void test_fault_checkpoint(void)
   crash_state = CRASH_STATE_PENDING;
   reserved_sram[1] = 0xDEADBE09U;
   operation_start(&operation, DEFAULT_FEATURES, CONFIG_OK, 9);
-  request(F_FORCE_PASSTHRU, 1);
+  request(FILTER_PROFILE, 1);
   mock_result = CONFIG_LOCK_ERROR;
   checkpoint();
   assert(operation.mode == STATE_FAULT);
@@ -396,7 +413,12 @@ static void test_fault_checkpoint(void)
   checkpoint();
   assert(reserved_sram[1] == 0xDEADBE09U);
   /* A healthy user-selected passthrough still clears the streak. */
-  operation_start(&operation, F_FORCE_PASSTHRU, CONFIG_OK, 9);
+  ticks = BENCH_SETTLE_MS;
+  watchdog_start(&watchdog, ticks);
+  operation_start(&operation, STOCK_PROFILE, CONFIG_OK, 9);
+  request(F_FORCE_PASSTHRU, 0);
+  assert(operation.mode == STATE_PASSTHROUGH);
+  ticks = 119990U;
   checkpoint();
   assert(reserved_sram[1] == 0xDEADBE00U);
 }
@@ -432,7 +454,9 @@ static void test_diagnostics(void)
   memset((uint8_t *)_app_start + _app_start[0], 0x55, DIAGNOSTIC_SIGNATURE_BYTES);
   assert(isotp_on_message(&query,1,result,256) == DIAGNOSTIC_SIGNATURE_BYTES);
   assert(result[0] == 0x55 && result[DIAGNOSTIC_SIGNATURE_BYTES - 1U] == 0x55);
-  operation_start(&operation, F_FORCE_PASSTHRU, CONFIG_OK, 2);
+  ticks = BENCH_SETTLE_MS;
+  operation_start(&operation, STOCK_PROFILE, CONFIG_OK, 2);
+  request(F_FORCE_PASSTHRU, 0);
   boot_flags = reset_flags(1U << 29);
   boot_count = 2;
   const CAN_RxHeaderTypeDef frame = {.StdId=CAN_FILTER_ISOTP_RX,.DLC=8};

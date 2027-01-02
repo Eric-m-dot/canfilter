@@ -51,6 +51,8 @@ bool control_pre_collision_idle(uint32_t id, const uint8_t *data, uint32_t dlc, 
 // Direct-only FILTER. Caller verifies frame direction, format, DLC and checksum.
 // Only FILTER_REFRESH restarts the independent timer in the gateway.
 bool control_filter_ready(uint32_t now);
+bool control_cancel_requested(const uint8_t *data);
+bool control_radar_priority(const uint8_t data[8]);
 bool control_filter_stream_fresh(uint32_t now);
 filter_observation control_filter_observe_direct(const uint8_t data[8], uint32_t now);
 bool control_radar_duplicate(const uint8_t data[8], uint32_t now);

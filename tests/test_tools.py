@@ -15,7 +15,7 @@ with patch.dict(sys.modules, panda=Mock()):
     import python as client
 
 
-def health(seq=0, result=128, mode=1, flags=0, active=0, requested=0, version=3):
+def health(seq=0, result=128, mode=1, flags=0, active=0, requested=0, version=6):
     return struct.pack('<8BHH', version, flags, 3, mode, 0, result, seq, 0, active, requested)
 
 
@@ -127,14 +127,50 @@ class DiagnosticTests(unittest.TestCase):
         panda = adapter.Panda.return_value
         panda.can_recv.return_value = []
         with patch.object(client.FilterHandle, 'transact',
-                          side_effect=[b'log', bytes(128), bytes(60), health()]) as transact:
+                          side_effect=[b'log', bytes(128), b'\x01' + bytes(59), health()]) as transact:
             self.assertEqual(client.CanFilter.get_log(panda), b'log')
             self.assertEqual(client.CanFilter.get_signature(panda), bytes(128))
             output = self.run_bench_cli(adapter, 'get_state.py', '--health')
             self.assertIn('cfg_version', output)
-            self.assertIn("'health_version': 3", output)
+            self.assertIn("'health_version': 6", output)
+            self.assertIn("'startup_selection': 'DISABLED'", output)
+            self.assertIn("'late_command': False", output)
             self.assertEqual(transact.call_args_list, [call(bytes([i])) for i in range(4)])
         self.assertEqual(panda.method_calls, [call.can_recv()])
+
+    def test_startup_selection_depends_on_paired_health(self):
+        state = b'\x01\x00\x60\x00' + bytes(54)
+        names = ('DISABLED', 'LISTENING', 'FILTER', 'STOCK_TIMEOUT', 'STOCK_LOSS', 'STOCK_RESET')
+        for version in (5, 6):
+            for code, name in enumerate(names):
+                late = int(code >= 3)
+                with self.subTest(version=version, code=code), patch.object(client.FilterHandle, 'transact',
+                        side_effect=[state + bytes([code, late]), health(active=0x60, version=version)]) as request:
+                    if version == 6 and code == 3:
+                        with self.assertRaisesRegex(ValueError, 'startup selection'):
+                            client.CanFilter.get_state(Mock(), include_health=True)
+                        continue
+                    result = client.CanFilter.get_state(Mock(), include_health=True)
+                    self.assertEqual(request.call_args_list, [call(b'\x02'), call(b'\x03')])
+                    self.assertEqual(result['startup_selection'], name)
+                    self.assertIs(result['late_command'], bool(late))
+                    self.assertEqual(result['health']['active_features'], 0x60)
+        for version in (1, 2, 3, 4):
+            with self.subTest(version=version), patch.object(client.FilterHandle, 'transact',
+                    side_effect=[state + b'\xff\xff', health(version=version, active=0x60)]):
+                result = client.CanFilter.get_state(Mock(), include_health=True)
+                self.assertNotIn('startup_selection', result)
+                self.assertNotIn('late_command', result)
+        with patch.object(client.FilterHandle, 'transact', return_value=state + b'\x04\x01') as request:
+            self.assertNotIn('startup_selection', client.CanFilter.get_state(Mock()))
+            request.assert_called_once_with(b'\x02')
+
+    def test_paired_read_rejects_incompatible_state(self):
+        for payload in (bytes(60), b'\x01\x00\x60' + bytes(57),
+                        b'\x01' + bytes(57) + b'\x06\x00', b'\x01' + bytes(57) + b'\x00\x02'):
+            with self.subTest(payload=payload), patch.object(client.FilterHandle, 'transact',
+                    side_effect=[payload, health()]), self.assertRaises(ValueError):
+                client.CanFilter.get_state(Mock(), include_health=True)
 
     def test_reset_cli_reports_unconfirmed_and_preserves_adapter_policy(self):
         adapter = Mock()
@@ -239,7 +275,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(panda.can_send.call_count, 2)
 
     def test_legacy_and_invalid(self):
-        for response in (b'\xff', b'', b'\x04' + bytes(11)):
+        for response in (b'\xff', b'', b'\x07' + bytes(11)):
             with patch.object(client.FilterHandle, 'transact', return_value=response):
                 with self.assertRaises(ValueError):
                     client.CanFilter.get_health(Mock())
@@ -271,6 +307,7 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_feature_cli_rejects_unsupported_requests_before_adapter_access(self):
         for args in ([], ['STOCK'], ['STOCK', '2'], ['STOCK', '0', 'extra'], ['PASSTHRU,STOCK', '1'],
+                     ['PASSTHRU', '1'], ['STOCKMIRROR', '0'],
                      ['STOCKMIRROR', '1'], ['STOCKMIRROR,FILTER', '0'], ['FILTER,STOCK', '0'],
                      ['LOCKSPEED', '1'], ['FAKELEAD', '0'], ['MIRRORMSG', '0'], ['DISTANCEREQ', '1'],
                      ['LOCKSPEED,MIRRORMSG,DISTANCEREQ', '1'], ['PASSTHRU,MIRRORMSG', '0'], ['0x0064', '1']):
@@ -282,20 +319,20 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_feature_api_rejects_invalid_masks_and_save_flags(self):
         panda = Mock()
-        for mask in (4, 8, 32, 64, 0x64, 0x30, 0x74, 0x80, 0xB4, 0xF0, -1, 0x10000, False, 0.0):
-            with self.assertRaises(ValueError):
-                client.CanFilter.set_features(panda, mask, False)
+        for mask in (4, 8, 32, 64, 0x64, 0x30, 0x74, 0x80, 0xB0, 0xB4, 0xF0, -1, 0x10000, False, 0.0):
+            for save in (False, True):
+                with self.assertRaises(ValueError):
+                    client.CanFilter.set_features(panda, mask, save)
         with self.assertRaisesRegex(ValueError, 'temporary only'):
-            client.CanFilter.set_features(panda, 0xB0, True)
+            client.CanFilter.set_features(panda, 0x10, True)
         for save in (2, -1, '1', 0.0):
             with self.assertRaises(ValueError):
                 client.CanFilter.set_features(panda, 0, save)
         self.assertEqual(panda.mock_calls, [])
 
     def test_feature_cli_preserves_adapter_policy_and_checks_mode(self):
-        for name, mask, mode in (('FILTER', 0x60, 1), ('STOCK', 0, 1), ('PASSTHRU', 16, 2),
-                                 ('STOCKMIRROR', 0xB0, 5)):
-            for save in ((0,) if name == 'STOCKMIRROR' else (0, 1)):
+        for name, mask, mode in (('FILTER', 0x60, 1), ('STOCK', 0, 1), ('PASSTHRU', 16, 2)):
+            for save in ((0,) if name == 'PASSTHRU' else (0, 1)):
                 adapter = Mock()
                 result = health(1, 0 if save else 131, mode, active=mask, requested=mask)
                 output = self.run_feature_cli(adapter, [name, str(save)], [health(active=0x60), result])
@@ -308,38 +345,44 @@ class DiagnosticTests(unittest.TestCase):
             self.run_feature_cli(Mock(), ['STOCK', '0'], [health(), health(1, 131, 4, active=0)])
 
     def test_old_health_with_matching_mask_is_read_only(self):
-        for version in (1, 2):
+        for version in (1, 2, 3, 4, 5):
             with patch.object(client.FilterHandle, 'transact', return_value=health(version=version)):
                 self.assertEqual(client.CanFilter.get_health(Mock())['health_version'], version)
             with self.assertRaisesRegex(SystemExit, 'Firmware health version changed'):
                 self.run_feature_cli(Mock(), ['STOCK', '0'], [health(), health(1, 131, version=version)])
-        for first in (health(version=1), health(version=2), health(active=0x64), health(active=16, mode=1),
-                      health(active=0x60, mode=5), health(active=0xB0, mode=2)):
+        for first in (health(version=1), health(version=2), health(version=3), health(version=4), health(version=5),
+                      health(active=0x64),
+                      health(active=16, mode=1), health(active=0x60, mode=5), health(active=0xB0, mode=2),
+                      health(active=0xB0, mode=5)):
             adapter = Mock()
             with self.assertRaisesRegex(SystemExit, 'No configuration sent'):
                 self.run_feature_cli(adapter, ['STOCK', '0'], [first])
             adapter.Panda.return_value.can_send.assert_not_called()
 
-    def test_stock_mirror_is_distinct_from_silent_passthrough(self):
+    def test_legacy_stock_mirror_is_read_only(self):
         with patch.object(client.FilterHandle, 'transact', return_value=b'\x01\x02\xb0\x00' + bytes(56)):
             self.assertTrue(client.CanFilter.get_state(Mock())['features']['STOCKMIRROR'])
+        with patch.object(client.FilterHandle, 'transact', return_value=health(mode=5, active=0xB0, version=3)):
+            self.assertEqual(client.CanFilter.get_health(Mock())['mode'], 'STOCK_MIRROR')
+        for version in (4, 5, 6):
+            with patch.object(client.FilterHandle, 'transact', return_value=health(mode=5, active=0xB0, version=version)):
+                self.assertEqual(client.CanFilter.get_health(Mock())['mode'], 'UNKNOWN')
+
+    def test_feature_acknowledgement_requires_exact_mode_and_mask(self):
         with self.assertRaisesRegex(SystemExit, 'unconfirmed'):
-            self.run_feature_cli(Mock(), ['STOCKMIRROR', '0'],
-                                 [health(), health(1, 131, mode=2, active=0xB0, requested=0xB0)])
+            self.run_feature_cli(Mock(), ['PASSTHRU', '0'],
+                                 [health(), health(1, 131, mode=1, active=0x10, requested=0x10)])
         # Both STOCK and FILTER report normal mode. Check the mask as well.
         with self.assertRaisesRegex(SystemExit, 'unconfirmed'):
             self.run_feature_cli(Mock(), ['FILTER', '0'], [health(), health(1, 131, active=0, requested=0x60)])
 
-    def test_stock_mirror_exit_is_temporary_and_honors_firmware_denials(self):
-        initial = health(mode=5, active=0xB0)
-        adapter = Mock()
-        with self.assertRaisesRegex(SystemExit, 'Cannot save'):
-            self.run_feature_cli(adapter, ['FILTER', '1'], [initial])
-        adapter.Panda.return_value.can_send.assert_not_called()
-        output = self.run_feature_cli(Mock(), ['FILTER', '0'],
-                                      [initial, health(1, 131, active=0x60, requested=0x60)])
-        self.assertIn('TEMPORARY', output)
-        for start, target, requested in ((initial, 'FILTER', 0x60), (health(), 'STOCKMIRROR', 0xB0)):
+    def test_diagnostic_passthrough_exit_and_firmware_denials(self):
+        initial = health(result=131, mode=2, active=0x10, requested=0x10)
+        for name, mask in (('STOCK', 0), ('FILTER', 0x60)):
+            output = self.run_feature_cli(Mock(), [name, '1'],
+                                          [initial, health(1, 0, active=mask, requested=mask)])
+            self.assertIn(f'OK   Profile {name}', output)
+        for start, target, requested in ((initial, 'FILTER', 0x60), (health(), 'PASSTHRU', 0x10)):
             adapter = Mock()
             denied = health(1, 130, mode=start[3], active=int.from_bytes(start[8:10], 'little'), requested=requested)
             with self.assertRaisesRegex(SystemExit, 'DENIED'):
@@ -362,12 +405,14 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_save_acknowledgement(self):
         def apply(responses):
-            return self.run_feature_cli(Mock(), ['PASSTHRU', '1'], responses)
-        self.assertIn('PASSTHROUGH', apply([health(255), health(0, 129), health(0, 0, 2, 0, 16, 16)]))
+            return self.run_feature_cli(Mock(), ['FILTER', '1'], responses)
+        self.assertIn('FILTER', apply([health(255), health(0, 129), health(0, 0, active=0x60, requested=0x60)]))
         with self.assertRaisesRegex(SystemExit, 'DENIED.*copy may have committed'):
-            apply([health(), health(1, 130, requested=16)])
+            apply([health(), health(1, 130, requested=0x60)])
         with self.assertRaisesRegex(SystemExit, 'intervened'):
-            apply([health(), health(2, 0, 2, 0, 16, 16)])
+            apply([health(), health(2, 0, active=0x60, requested=0x60)])
+        with self.assertRaisesRegex(SystemExit, 'unconfirmed'):
+            apply([health(), health(1, 131, active=0x60, requested=0x60)])
 
 
 class ProjectTests(unittest.TestCase):

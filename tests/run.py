@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BOARD = ROOT / 'board'
 CORE = BOARD / 'Core'
 TESTS = ROOT / 'tests'
-GATEWAY = ['watchdog', 'operating_state', 'maintenance', 'control', 'isotp', 'can_queue', 'diagnostics']
+GATEWAY = ['watchdog', 'operating_state', 'maintenance', 'control', 'acc_startup', 'isotp', 'can_queue', 'diagnostics']
 CASES = {
     'startup': [],
     'watchdog': ['watchdog'],
@@ -22,7 +22,7 @@ CASES = {
     'gateway': GATEWAY,
     'stock_acc': GATEWAY,
     'filter': GATEWAY,
-    'stock_mirror': GATEWAY,
+    'passthrough': GATEWAY,
     'saturation': GATEWAY,
     'faults': GATEWAY,
 }
@@ -85,7 +85,7 @@ def run():
                 exe = build(cc, tmp, 'replay_gateway', GATEWAY, debug, reference_acc=reference)
                 args = ['--reference-acc'] if reference else []
                 subprocess.run([sys.executable, '-B', TESTS / 'test_replay.py', exe, *args], cwd=tmp, check=True)
-    for test in ['test_capture.py', 'test_tools.py', 'test_bench.py']:
+    for test in ['test_capture.py', 'test_tools.py', 'test_bench.py', 'test_acc_review.py']:
         subprocess.run([sys.executable, TESTS / test], check=True)
 
 

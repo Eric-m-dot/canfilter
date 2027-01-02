@@ -9,9 +9,10 @@ import re
 from threading import Event
 from uuid import uuid4
 
+from .acc import analyze_acc
 from .engine import Failure, Runner
-from .protocol import BITRATE, MASK_HELP, MASK_MODES, NORMAL_MASK, SCENARIOS, STARTUP_SECONDS, Interrupted
-from .report import render
+from .protocol import BITRATE, MASK_HELP, MASK_MODES, SCENARIOS, STARTUP_SECONDS, STOCK_MASK, Interrupted
+from .report import render, render_acc
 from .simulator import Simulator
 from .usb import channels, discover, open_pair
 
@@ -37,7 +38,7 @@ class Config:
     confirmed: bool = False
     scenario: str = "pass"
     expected_revision: str = ""
-    expected_mask: int = NORMAL_MASK
+    expected_mask: int = STOCK_MASK
 
     def __post_init__(self):
         _check_mask(self.expected_mask)
@@ -170,13 +171,25 @@ def run(config, stop=None, progress=None, output=None, power=None):
     if result["cases"] and not result["cases"][-1]["detail"]:
         result["cases"][-1].update(verdict=verdict, detail=reason)
     result.update(verdict=verdict, reason=reason)
+    return _save_report(folder, result, render)
+
+
+def review_acc(ingress, egress, expected_mask, output=None, stop=None):
+    """Review existing evidence without opening a CAN connection or copying the trace."""
+    started = datetime.now(timezone.utc)
+    result = analyze_acc(ingress, egress, expected_mask, stop)
+    result["started_utc"] = started.isoformat()
+    return _save_report(_destination(output, started), result, render_acc)
+
+
+def _save_report(folder, result, renderer):
     (folder / "result.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     report = folder / "index.html"
-    report.write_text(render(result), encoding="utf-8")
+    report.write_text(renderer(result), encoding="utf-8")
     return report, result
 
 
-def worker(events, stop, config=None, backend=None):
+def worker(events, stop, config=None, backend=None, review=None):
     """Both front ends control the run on a worker thread via the same queue."""
     def progress(name, sent, expected):
         events.put(("progress", (name, sent, expected)))
@@ -185,7 +198,9 @@ def worker(events, stop, config=None, backend=None):
         events.put(("power", (phase, message, confirmation)))
 
     try:
-        if config is None:
+        if review is not None:
+            events.put(("done", review_acc(*review, stop=stop)))
+        elif config is None:
             events.put(("devices", discover(backend)))
         else:
             events.put(("done", run(config, stop=stop, progress=progress, power=power)))

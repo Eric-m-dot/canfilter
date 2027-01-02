@@ -80,6 +80,47 @@ def _metrics(items):
     ) + '</div>'
 
 
+def render_acc(result):
+    """Summarize field preservation separately from controller compatibility."""
+    mask, ref = result["expected_mask"], result["reference"]
+    cases, verdict = result["cases"], result["verdict"]
+    rows = []
+    for case in cases:
+        review = ", ".join(case["reference_differences"]) or "Neither"
+        values = [case[k] for k in ("acc_type", "allow_long_press", "lockout", "seen", "matched")]
+        cells = "".join(f"<td>{_text(v)}</td>" for v in values)
+        badge = f'<span class="badge {_tone(case["verdict"])}">{_text(case["verdict"])}</span>'
+        rows.append(f'<tr>{cells}<td>{badge}</td><td class="missing">{_text(review)}</td></tr>')
+    stats = _metrics([("Combinations seen", f'{sum(bool(c["seen"]) for c in cases)}/{len(cases)}'),
+                      ("0x1D3 matched", result["pcm_matched"]),
+                      ("0x343 observed", sum(c["seen"] for c in cases)),
+                      ("0x2AA required", "Yes" if result["mirror_required"] else "No")])
+    timing = ('<p>FILTER requires a capture taken while LISTENING. '
+              'Trace timing alone cannot establish boot state.</p>' if result["mirror_required"] else '')
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>V1e ACC trace review</title><style>{_CSS}</style><main>
+<header><strong>Phase 4 · V1e · Offline review</strong>{_text(result["started_utc"])}</header>
+<h1>Factory ACC field preservation</h1>
+<p>Recorded profile &nbsp; 0x{mask:04X} · {_text(MASK_NAMES[mask])}</p>
+{timing}
+<div class="summary {_tone(verdict)}"><strong>{_text(verdict)}</strong><p>{_text(result["reason"])}</p></div>
+{stats}
+<h2>Radar inputs and matched outputs</h2>
+<p>Each match includes the original and any required mirror with its own checksum.
+The lockout comes from the preceding vehicle 0x1D3. All values are raw.</p>
+<div class="scroll"><table><thead><tr><th>ACC_TYPE</th><th>ALLOW_LONG_PRESS</th><th>Lockout</th>
+<th>Seen</th><th>Matched</th><th>Preservation</th><th class="missing">Fields differing from reference</th>
+</tr></thead><tbody>{''.join(rows)}</tbody></table></div>
+<h2>Controller comparison</h2>
+<p>The sunnypilot {_text(ref["revision"])} {_text(ref["path"])} reference uses
+ACC_TYPE {ref["acc_type"]} and ALLOW_LONG_PRESS {ref["allow_long_press"]}.
+Differences require review for the specific controller and vehicle. This check reads files only.</p>
+<p class="warning">Alpha compatibility remains unverified. Retain low-speed lockout and Panda checks.
+This result cannot establish button behavior, vehicle response, relay clearance or timing.</p>
+<footer>Private summary · No raw frames copied<a href="result.json">Result JSON</a></footer></main></html>"""
+
+
 def _stream(stream):
     source = stream['source']
     direction = {'A': 'A → B', 'B': 'B → A'}.get(source, source)
@@ -118,7 +159,7 @@ def _startup(result):
         ('Observed seconds', f'{startup["elapsed_s"]} / {startup["required_s"]}'),
         ('Expected revision', startup['expected_revision']),
         ('Expected mask', f'0x{mask:04X}'),
-        ('Expected mode', MASK_NAMES.get(mask, 'Unknown')),
+        ('Expected profile', MASK_NAMES.get(mask, 'Unknown')),
     ])
     confirmations = ''
     if 'power' in result:
@@ -138,23 +179,27 @@ def _startup(result):
 def _snapshots(snapshots):
     if not snapshots:
         return '<p class="muted">No diagnostic snapshots recorded. Filter health was not verified.</p>'
-    modes = {0: 'Starting', 1: 'Normal', 2: 'Passthrough', 3: 'Maintenance', 4: 'Fault', 5: 'Stock + mirror'}
+    modes = {0: 'Starting', 1: 'Normal', 2: 'Passthrough', 3: 'Maintenance', 4: 'Fault'}
     rows = []
     for snap in snapshots:
         mask = snap['mask']
         mode = MASK_NAMES[mask] if MASK_MODES.get(mask) == snap['mode'] else modes.get(snap['mode'], snap['mode'])
+        late = ('Yes' if snap['late_command'] else 'No') if 'late_command' in snap else '—'
         fields = (snap['revision'], snap['health_version'], mode,
-                  f'0x{mask:04X}' if isinstance(mask, int) else mask, snap['uptime_ms'],
+                  f'0x{mask:04X}' if isinstance(mask, int) else mask,
+                  snap.get('startup_selection', '—'), late, snap['uptime_ms'],
                   snap['starts'], f'0x{snap["reset_flags"]:02X}', snap['received'], snap['rx_errors'], snap['send_errors'],
                   snap['can_errors'], snap['overflows'])
         cells = ''.join(f'<td>{_text(value)}</td>' for value in fields)
         rows.append(f'<tr><th scope="row">{_text(snap["stage"])}</th>{cells}</tr>')
     return f"""<div class="scroll"><table class="snap" aria-label="Filter diagnostics">
-    <thead><tr><th>Stage</th><th>Revision</th><th>Health version</th><th>Mode</th><th>Mask</th><th>Uptime (ms)</th>
+    <thead><tr><th>Stage</th><th>Revision</th><th>Health version</th><th>Profile</th><th>Mask</th>
+    <th>Startup selection</th><th>Late ACC command</th><th>Uptime (ms)</th>
     <th>Starts</th><th>Reset flags</th><th>RX</th><th>RX errors</th><th>TX errors</th><th>CAN errors</th><th>Overflow</th></tr></thead>
     <tbody>{''.join(rows)}</tbody></table></div>
     <p class="muted">Counters are cumulative within a boot. RX includes diagnostic requests.
-    Overflow counts software queue events.</p>"""
+    Overflow counts software queue events. The FILTER profile can select stock forwarding.
+    This isolated plan sends no ACC commands.</p>"""
 
 
 def render(result: dict) -> str:

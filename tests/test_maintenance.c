@@ -14,9 +14,11 @@ static unsigned programs, erases;
 
 /* Retain legacy storage coverage even when old features cannot be active. */
 #ifdef CANFILTER_ACC_REFERENCE
-enum { NORMAL_MASK = 0x64U };
+enum { NORMAL_MASK = 0x64U, ALTERNATE_MASK = F_FORCE_PASSTHRU };
+#define ALTERNATE_MODE STATE_PASSTHROUGH
 #else
-enum { NORMAL_MASK = 0U };
+enum { NORMAL_MASK = STOCK_PROFILE, ALTERNATE_MASK = FILTER_PROFILE };
+#define ALTERNATE_MODE STATE_NORMAL
 #endif
 
 uint32_t LL_GetFlashSize(void) { return 256U; }
@@ -63,7 +65,7 @@ HAL_StatusTypeDef HAL_FLASHEx_Erase(FLASH_EraseInitTypeDef *request, uint32_t *e
 static void restart(uint8_t boots)
 {
   FLASH->CR = FLASH_CR_LOCK;
-  uint16_t initial = 0x64;
+  uint16_t initial = NORMAL_MASK;
   ConfigResult loaded = configuration_load(&initial);
   operation_start(&op, initial, loaded, boots);
   permit = true;
@@ -84,7 +86,7 @@ static void checkpoint(uint32_t now)
 static void check_fault_rejection(uint16_t saved)
 {
   for (uint8_t persist = 0; persist <= 1; ++persist) {
-    operation_request(&op, saved ^ F_FORCE_PASSTHRU, persist, 3100);
+    operation_request(&op, saved == NORMAL_MASK ? ALTERNATE_MASK : NORMAL_MASK, persist, 3100);
     assert(op.result == SAVE_DENIED && op.mode == STATE_FAULT);
     assert(!maintenance_begin(&op, 3110, true, true));
     assert(op.features == saved && !configuration_write_permitted());
@@ -94,11 +96,11 @@ static void check_fault_rejection(uint16_t saved)
 static void test_fatal_results(void)
 {
   const ConfigResult errors[] = {CONFIG_LOCK_ERROR, CONFIG_LAYOUT_ERROR, CONFIG_CORRUPT};
-  const uint16_t modes[] = {NORMAL_MASK, F_FORCE_PASSTHRU};
+  const uint16_t modes[] = {NORMAL_MASK, ALTERNATE_MASK};
   for (unsigned i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
     for (unsigned j = 0; j < sizeof(modes) / sizeof(modes[0]); ++j) {
       operation_start(&op, modes[j], CONFIG_OK, 1);
-      operation_request(&op, modes[j] ^ F_FORCE_PASSTHRU, 1, 3000);
+      operation_request(&op, modes[1U - j], 1, 3000);
       assert(maintenance_begin(&op, 3010, true, true));
       maintenance_finish(&op, errors[i]);
       assert(op.result == errors[i] && op.mode == STATE_FAULT);
@@ -113,13 +115,13 @@ static void test_reset_persistence(void)
    * The first watchdog reset interrupts a save between the two copies. */
   memset(memory, 0xFF, sizeof(memory));
   restart(1);
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
+  operation_request(&op, ALTERNATE_MASK, 1, 3000);
   checkpoint(3010);
   assert(op.result == SAVE_PENDING && op.mode == STATE_MAINTENANCE);
   restart(2);
-  assert(op.loaded == CONFIG_RECOVERED && op.features == F_FORCE_PASSTHRU);
-  assert(op.result == SAVE_NONE && op.mode == STATE_PASSTHROUGH);
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
+  assert(op.loaded == CONFIG_RECOVERED && op.features == ALTERNATE_MASK);
+  assert(op.result == SAVE_NONE && op.mode == ALTERNATE_MODE);
+  operation_request(&op, ALTERNATE_MASK, 1, 3000);
   checkpoint(3010);
   assert(op.result == CONFIG_OK);
 
@@ -128,17 +130,46 @@ static void test_reset_persistence(void)
     operation_request(&op, 0, 0, 3100);
     assert(op.mode == STATE_NORMAL && op.result == SAVE_TEMPORARY);
     restart(boots);
-    assert(op.loaded == CONFIG_OK && op.features == F_FORCE_PASSTHRU);
-    assert(op.mode == (boots < CRASH_THRS_PASSTHRU ? STATE_PASSTHROUGH : STATE_FAULT));
+    assert(op.loaded == CONFIG_OK && op.features == ALTERNATE_MASK);
+    assert(op.mode == (boots < CRASH_THRS_PASSTHRU ? ALTERNATE_MODE : STATE_FAULT));
     assert(op.result == SAVE_NONE && op.steps == 0);
   }
-  check_fault_rejection(F_FORCE_PASSTHRU);
+  check_fault_rejection(ALTERNATE_MASK);
   restart(1);  /* Cold boot clears the simulated crash count. */
-  assert(op.loaded == CONFIG_OK && op.features == F_FORCE_PASSTHRU);
-  assert(op.mode == STATE_PASSTHROUGH && programs == writes && erases == cleared);
+  assert(op.loaded == CONFIG_OK && op.features == ALTERNATE_MASK);
+  assert(op.mode == ALTERNATE_MODE && programs == writes && erases == cleared);
 }
 
 #ifndef CANFILTER_ACC_REFERENCE
+static void test_diagnostic_persistence(void)
+{
+  memset(memory, 0xFF, sizeof(memory));
+  memory[1024] = F_FORCE_PASSTHRU;  /* A previously persisted diagnostic setting */
+  unsigned writes = programs, cleared = erases;
+  restart(1);
+  assert(op.loaded == CONFIG_OK && op.features == STOCK_PROFILE && op.mode == STATE_NORMAL);
+  assert(!persistent_profile(F_FORCE_PASSTHRU));
+  assert(persistent_profile(STOCK_PROFILE) && persistent_profile(FILTER_PROFILE));
+  for (unsigned i = 0; i < 2; ++i) {
+    uint16_t desired = i ? STOCK_PROFILE : FILTER_PROFILE;
+    operation_request(&op, F_FORCE_PASSTHRU, 1, BENCH_SETTLE_MS);
+    assert(op.result == SAVE_DENIED && !maintenance_begin(&op, 3010, true, true));
+    operation_request(&op, F_FORCE_PASSTHRU, 0, 3100);
+    assert(op.result == SAVE_TEMPORARY && op.mode == STATE_PASSTHROUGH);
+    assert(programs == writes && erases == cleared);
+    restart(1);
+    assert(op.mode == STATE_NORMAL && op.features != desired && op.result == SAVE_NONE);
+    operation_request(&op, F_FORCE_PASSTHRU, 0, 3100);
+    operation_request(&op, desired, 1, 3200);
+    for (unsigned t = 3210; op.result == SAVE_PENDING; t += 10) checkpoint(t);
+    assert(op.result == CONFIG_OK && op.features == desired && op.mode == STATE_NORMAL);
+    restart(1);
+    assert(op.loaded == CONFIG_OK && op.features == desired && op.mode == STATE_NORMAL);
+    writes = programs;
+    cleared = erases;
+  }
+}
+
 static void test_filter_profile(void)
 {
   memset(memory, 0xFF, sizeof(memory));
@@ -179,12 +210,12 @@ int main(void)
   assert(!programs && !erases && memory[1024] == 0x64);
   restart(1);
 #endif
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
+  operation_request(&op, ALTERNATE_MASK, 1, 3000);
   assert(!programs && !erases && op.mode == STATE_NORMAL);
   checkpoint(3010);
   assert(op.result == SAVE_PENDING && op.features == NORMAL_MASK);
   operation_request(&op, 0, 0, 3011);
-  assert(op.requested == F_FORCE_PASSTHRU && op.sequence == 1);
+  assert(op.requested == ALTERNATE_MASK && op.sequence == 1);
   assert(!maintenance_begin(&op, 3020, true, false)); /* diagnostic poll */
   assert(op.mode == STATE_MAINTENANCE && !erases);
   fail_erase = true;
@@ -192,20 +223,20 @@ int main(void)
   assert(op.result == CONFIG_ERASE_ERROR && op.mode == STATE_NORMAL);
   assert(memory[1024] == 0x64);
   restart(1);
-  assert(op.loaded == CONFIG_RECOVERED && op.mode == STATE_PASSTHROUGH);
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
+  assert(op.loaded == CONFIG_RECOVERED && op.mode == ALTERNATE_MODE && op.features == ALTERNATE_MASK);
+  operation_request(&op, ALTERNATE_MASK, 1, 3000);
   checkpoint(3010);
   assert(op.mode == STATE_MAINTENANCE && memory[1024] == UINT16_MAX);
   checkpoint(3020);
-  assert(op.result == CONFIG_OK && op.mode == STATE_PASSTHROUGH);
+  assert(op.result == CONFIG_OK && op.mode == ALTERNATE_MODE && op.features == ALTERNATE_MASK);
   restart(1);
-  assert(op.loaded == CONFIG_OK && op.mode == STATE_PASSTHROUGH);
+  assert(op.loaded == CONFIG_OK && op.mode == ALTERNATE_MODE && op.features == ALTERNATE_MASK);
 
   operation_request(&op, NORMAL_MASK, 1, 3000);
   checkpoint(3010);
   op.traffic_seen = true;
   assert(!maintenance_begin(&op, 3020, true, true));
-  assert(op.mode == STATE_PASSTHROUGH && op.result == SAVE_DENIED);
+  assert(op.mode == ALTERNATE_MODE && op.features == ALTERNATE_MASK && op.result == SAVE_DENIED);
   restart(1);
   assert(op.loaded == CONFIG_RECOVERED && op.features == NORMAL_MASK);
   operation_request(&op, NORMAL_MASK, 1, 3000);
@@ -214,27 +245,27 @@ int main(void)
 
   /* A bench window or health failure cannot become a later surprise write. */
   unsigned previous = programs;
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
+  operation_request(&op, ALTERNATE_MASK, 1, 3000);
   assert(!maintenance_begin(&op, 3000 + MAINTENANCE_REQUEST_MS, true, true));
   assert(op.result == SAVE_DENIED);
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 4000);
+  operation_request(&op, ALTERNATE_MASK, 1, 4000);
   assert(!maintenance_begin(&op, 4010, false, true));
   assert(!maintenance_begin(&op, 4020, true, true));
   assert(op.mode == STATE_NORMAL && programs == previous);
   /* Request a real change. Re-saving normal would take the no-write path. */
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 5000);
+  operation_request(&op, ALTERNATE_MASK, 1, 5000);
   permit = false;
   checkpoint(5010);
   assert(op.result == CONFIG_CONTEXT_ERROR && programs == previous);
 
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 5500);
+  operation_request(&op, ALTERNATE_MASK, 1, 5500);
   assert(maintenance_begin(&op, 5510, true, true));
   op.mode = STATE_FAULT;
   maintenance_finish(&op, CONFIG_OK);
   assert(!maintenance_begin(&op, 5520, true, true));
   assert(op.mode == STATE_FAULT && op.features == NORMAL_MASK);
   restart(1);
-  operation_request(&op, F_FORCE_PASSTHRU, 1, 3000);
+  operation_request(&op, ALTERNATE_MASK, 1, 3000);
   for (unsigned i = 0; i < MAINTENANCE_MAX_STEPS; ++i) {
     assert(maintenance_begin(&op, 3010 + 10 * i, true, true));
     maintenance_finish(&op, CONFIG_PENDING);
@@ -244,6 +275,7 @@ int main(void)
   test_reset_persistence();
 #ifndef CANFILTER_ACC_REFERENCE
   test_filter_profile();
+  test_diagnostic_persistence();
 #endif
   puts("Maintenance: migration, rejection, fatal errors, mirror repair and reset persistence passed");
   return 0;

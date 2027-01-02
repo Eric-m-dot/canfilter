@@ -4,22 +4,24 @@ from queue import Empty, SimpleQueue
 import signal
 from threading import Event, Thread
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 import webbrowser
 
 from .app import Config, parse_mask, worker
-from .protocol import MASK_NAMES, NORMAL_MASK
+from .protocol import MASK_NAMES, STOCK_MASK
 
 
 MODES = {
     "simulate": "Simulation",
     "calibrate": "Adapter calibration",
     "run": "Filter test",
+    "check-acc": "V1e ACC trace review",
 }
 TOPOLOGY = {
     "simulate": "Virtual traffic only. No USB devices are opened. Try a fault to check the report.",
     "calibrate": "One terminated cable between A and B. Disconnect the filter. Test each direction.",
     "run": "Keep filter power OFF until prompted. Connect A to CAN1 and B to CAN2 on separate buses.",
+    "check-acc": "Offline only. Compare synchronized ingress and egress files without opening USB devices.",
 }
 SCENARIOS = {
     "Clean forwarding": "pass", "Missing frame": "drop", "Duplicate frame": "duplicate",
@@ -46,7 +48,7 @@ class BenchWindow:
         self.sim_profile = tk.StringVar(value=next(iter(PROFILES)))
         self.a, self.b = tk.StringVar(), tk.StringVar()
         self.confirmed = tk.BooleanVar(value=False)
-        self.revision, self.mask = tk.StringVar(), tk.StringVar(value=f"0x{NORMAL_MASK:04X}")
+        self.revision, self.mask = tk.StringVar(), tk.StringVar(value=f"0x{STOCK_MASK:04X}")
         self.power_phase = self.confirmation = None
 
         style = ttk.Style(root)
@@ -93,6 +95,13 @@ class BenchWindow:
         self.profile = ttk.Combobox(self.virtual, textvariable=self.sim_profile,
                                     values=list(PROFILES), state="readonly", width=29)
         self.profile.pack(side="left")
+
+        self.review = ttk.Frame(body)
+        self.review.grid(row=2, sticky="ew")
+        ttk.Label(self.review, text="Profile recorded at startup").pack(side="left", padx=(0, 10))
+        self.review_profile = ttk.Combobox(self.review, values=list(PROFILES), state="readonly", width=29)
+        self.review_profile.pack(side="left")
+        self.review_profile.bind("<<ComboboxSelected>>", lambda _: self._select_mode())
 
         self.live = ttk.Frame(body)
         self.live.grid(row=2, sticky="ew")
@@ -165,7 +174,9 @@ class BenchWindow:
         a, b = self.a.get().strip(), self.b.get().strip()
         ready = self.mode.get() == "simulate" or (
             self.confirmed.get() and a and b and a.casefold() != b.casefold())
-        if self.mode.get() == "run":
+        if self.mode.get() == "check-acc":
+            ready = self.review_profile.get() in PROFILES
+        elif self.mode.get() == "run":
             try:
                 mask = parse_mask(self.mask.get().strip())
                 hint = MASK_NAMES[mask]
@@ -194,15 +205,23 @@ class BenchWindow:
         self._disarm()
         self.diagram.configure(text=TOPOLOGY[mode])
         self.start.configure(text={"simulate": "Run simulation", "calibrate": "Calibrate adapters",
-                                   "run": "Test filter"}[mode])
+                                   "run": "Test filter", "check-acc": "Choose trace pair…"}[mode])
+        self.table.heading("Sent", text="Seen" if mode == "check-acc" else "Sent")
         self.status.configure(text="Ready", foreground=INK)
         self._clear()
-        if mode == "simulate":
+        self.review.grid_remove()
+        if mode in ("simulate", "check-acc"):
             self.live.grid_remove()
             self.a.set("")
             self.b.set("")
-            self.virtual.grid()
-            self.note.configure(text="S1 sends A to B, S2 sends B to A and S3 tests both directions.")
+            if mode == "check-acc":
+                self.virtual.grid_remove()
+                self.review.grid()
+                self.note.configure(text="For FILTER use only captures taken while LISTENING. "
+                                         "V1e checks ACC_TYPE, ALLOW_LONG_PRESS and low-speed lockout preservation.")
+            else:
+                self.virtual.grid()
+                self.note.configure(text="S1 sends A to B, S2 sends B to A and S3 tests both directions.")
         else:
             self.virtual.grid_remove()
             self.live.grid()
@@ -226,8 +245,15 @@ class BenchWindow:
         self.busy = busy
         for widget in (*self.radios, self.refresh, self.check, self.build, *self.ports):
             widget.configure(state="disabled" if busy else "normal")
-        for widget in (self.driver, self.features, self.fault, self.profile):
+        for widget in (self.driver, self.features, self.fault, self.profile, self.review_profile):
             widget.configure(state="disabled" if busy else "readonly")
+        if self.mode.get() == "check-acc":
+            if busy:
+                self.bar.configure(mode="indeterminate")
+                self.bar.start()
+            else:
+                self.bar.stop()
+                self.bar.configure(mode="determinate", value=0)
         self._disarm()
 
     def _dispatch(self, **kwargs):
@@ -247,8 +273,11 @@ class BenchWindow:
         if self.busy or self.start.instate(["disabled"]):
             return
         mode = self.mode.get()
+        if mode == "check-acc":
+            self._review_traces()
+            return
         try:
-            mask = NORMAL_MASK
+            mask = STOCK_MASK
             if mode == "simulate":
                 mask = PROFILES[self.sim_profile.get()]
             elif mode == "run":
@@ -265,6 +294,24 @@ class BenchWindow:
         self.status.configure(text=f"{MODES[mode]} starting…", foreground=INK)
         self.cancel.configure(state="normal")
         self._dispatch(config=config)
+
+    def _review_traces(self):
+        formats = [("CAN traces", "*.csv *.candump *.log *.txt"), ("All files", "*")]
+        ingress = filedialog.askopenfilename(parent=self.root, filetypes=formats,
+                                             title="V1e (1 of 2) — Filter inputs (ingress)")
+        if not ingress:
+            return
+        egress = filedialog.askopenfilename(parent=self.root, filetypes=formats,
+                                            title="V1e (2 of 2) — Filter outputs (egress)",
+                                            initialdir=str(Path(ingress).parent))
+        if not egress:
+            return
+        if Path(ingress) == Path(egress):
+            messagebox.showerror("Check trace pair", "Choose distinct input and output files.", parent=self.root)
+            return
+        self.status.configure(text="Reviewing ACC traces…", foreground=INK)
+        self.cancel.configure(state="normal")
+        self._dispatch(review=(ingress, egress, PROFILES[self.review_profile.get()]))
 
     def _stop(self):
         if self.power_phase in ("off", "closing"):
@@ -351,8 +398,9 @@ class BenchWindow:
         startup = result.get("startup")
         prefix = f'Startup {startup["verdict"]} · {startup["elapsed_s"]} s. ' if startup else ""
         self.note.configure(text=prefix + result["reason"])
+        count = "seen" if result["mode"] == "check-acc" else "sent"
         for index, case in enumerate(self.cases):
-            values = [case[k] for k in ("name", "expected", "sent", "matched", "verdict")]
+            values = [case[k] for k in ("name", "expected", count, "matched", "verdict")]
             self.table.insert("", "end", iid=str(index), values=values, tags=(case["verdict"],))
 
     def _detail(self, event):
